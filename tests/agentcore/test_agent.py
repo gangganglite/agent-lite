@@ -6,7 +6,8 @@ from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
-from agentcore.message import AssistantMsg, TextBlock, UserMsg
+from agentcore.formatter import FormatterBase
+from agentcore.message import AssistantMsg, Msg, TextBlock, UserMsg
 from agentcore.model._deepseek._model import DeepSeekChatModel
 from agentcore.model._model_response import ChatResponse, FinishedReason
 from agentcore.model._model_usage import ChatUsage
@@ -33,14 +34,17 @@ class TestAgent(unittest.IsolatedAsyncioTestCase):
             self.requests.append(json.loads(request.content))
             return httpx2.Response(200, json=self.response)
 
-        client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_deepseek))
-        self.addAsyncCleanup(client.aclose)
-        model = DeepSeekChatModel(
+        self.client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_deepseek))
+        self.addAsyncCleanup(self.client.aclose)
+        self.agent = Agent(name="助手", system_prompt="只回答城市名。", model=self._make_model())
+
+    def _make_model(self, formatter: FormatterBase | None = None) -> DeepSeekChatModel:
+        return DeepSeekChatModel(
             credential=DeepSeekCredential(api_key=SecretStr("offline-test")),
             model="test-model",
-            http_client=client,
+            formatter=formatter,
+            http_client=self.client,
         )
-        self.agent = Agent(name="助手", system_prompt="只回答城市名。", model=model)
 
     async def test_single_turn_reply(self) -> None:
         """没有用量信息时，仍能返回完整的 ChatResponse。"""
@@ -78,6 +82,24 @@ class TestAgent(unittest.IsolatedAsyncioTestCase):
                 {"role": "assistant", "content": "请问哪个国家？"},
                 {"role": "user", "content": "法国\n首都"},
             ],
+        )
+
+    async def test_model_uses_custom_formatter(self) -> None:
+        """检查 SDK 实际发送的消息是否来自传入的 Formatter。"""
+        class PrefixFormatter(FormatterBase):
+            async def format(self, msgs: list[Msg]) -> list[dict[str, str]]:
+                return [
+                    {"role": msg.role, "content": f"{msg.name}：{msg.get_text_content()}"}
+                    for msg in msgs
+                ]
+
+        model = self._make_model(formatter=PrefixFormatter())
+        await model(messages=[UserMsg(name="小林", content="法国的首都是哪里？")])
+
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(
+            self.requests[0]["messages"],
+            [{"role": "user", "content": "小林：法国的首都是哪里？"}],
         )
 
     async def test_reply_with_usage(self) -> None:

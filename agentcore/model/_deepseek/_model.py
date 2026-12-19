@@ -6,6 +6,7 @@ from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion
 
 from agentcore.credential import DeepSeekCredential
+from agentcore.formatter import FormatterBase, DeepSeekChatFormatter
 from agentcore.message import Msg
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse
@@ -18,6 +19,7 @@ class DeepSeekChatModel(ChatModelBase):
         self,
         credential: DeepSeekCredential,
         model: str,
+        formatter: FormatterBase | None = None,
         *,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
@@ -27,16 +29,12 @@ class DeepSeekChatModel(ChatModelBase):
             base_url=credential.base_url,
             http_client=http_client,
         )
+        self.formatter = formatter or DeepSeekChatFormatter()
+
 
     async def _call_api(self, model_name: str, messages: list[Msg]) -> ChatResponse:
         start_datetime = datetime.now()
-        formatted_messages = [
-            {
-                "role": msg.role,
-                "content": msg.get_text_content(),
-            }
-            for msg in messages
-        ]
+        formatted_messages = await self.formatter.format(messages)
         response = await self.client.chat.completions.create(
             model=model_name,
             messages=formatted_messages,
