@@ -7,50 +7,102 @@ from pydantic import SecretStr
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
 from agentcore.model._deepseek._model import DeepSeekChatModel
+from agentcore.model._model_response import ChatResponse, FinishedReason
+from agentcore.model._model_usage import ChatUsage
 
 
 class TestAgent(unittest.IsolatedAsyncioTestCase):
-    async def test_single_turn_reply(self) -> None:
-        """验证单轮对话发送的消息顺序，以及最终返回的回复文本。"""
-        requests = []
+    async def asyncSetUp(self) -> None:
+        self.requests = []
+        self.response = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "巴黎"},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
 
         def mock_deepseek(request: httpx2.Request) -> httpx2.Response:
-            requests.append(json.loads(request.content))
-            return httpx2.Response(
-                200,
-                json={
-                    "id": "chatcmpl-test",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "test-model",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {"role": "assistant", "content": "巴黎"},
-                            "finish_reason": "stop",
-                        }
-                    ],
-                },
-            )
+            self.requests.append(json.loads(request.content))
+            return httpx2.Response(200, json=self.response)
 
-        transport = httpx2.MockTransport(mock_deepseek)
-        async with httpx2.AsyncClient(transport=transport) as client:
-            model = DeepSeekChatModel(
-                credential=DeepSeekCredential(api_key=SecretStr("offline-test")),
-                model="test-model",
-                http_client=client,
-            )
-            agent = Agent(name="助手", system_prompt="只回答城市名。", model=model)
-            reply = await agent.reply("法国的首都是哪里？")
+        client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_deepseek))
+        self.addAsyncCleanup(client.aclose)
+        model = DeepSeekChatModel(
+            credential=DeepSeekCredential(api_key=SecretStr("offline-test")),
+            model="test-model",
+            http_client=client,
+        )
+        self.agent = Agent(name="助手", system_prompt="只回答城市名。", model=model)
 
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(requests[0]["model"], "test-model")
-        self.assertIs(requests[0]["stream"], False)
+    async def test_single_turn_reply(self) -> None:
+        """没有用量信息时，仍能返回完整的 ChatResponse。"""
+        reply = await self.agent.reply("法国的首都是哪里？")
+
+        self.assertEqual(len(self.requests), 1)
+        request = self.requests[0]
+        self.assertEqual(request["model"], "test-model")
+        self.assertIs(request["stream"], False)
         self.assertEqual(
-            requests[0]["messages"],
+            request["messages"],
             [
                 {"role": "system", "content": "只回答城市名。"},
                 {"role": "user", "content": "法国的首都是哪里？"},
             ],
         )
-        self.assertEqual(reply, "巴黎")
+        self.assertIsInstance(reply, ChatResponse)
+        self.assertEqual(reply.id, "chatcmpl-test")
+        self.assertEqual(reply.content, "巴黎")
+        self.assertIs(reply.is_last, True)
+        self.assertIs(reply.finished_reason, FinishedReason.COMPLETED)
+        self.assertIsNone(reply.usage)
+
+    async def test_reply_with_usage(self) -> None:
+        """将模型返回的 Token 用量和缓存命中数解析为 ChatUsage。"""
+        self.response["usage"] = {
+            "prompt_tokens": 20,
+            "completion_tokens": 2,
+            "total_tokens": 22,
+            "prompt_cache_hit_tokens": 8,
+        }
+
+        reply = await self.agent.reply("法国的首都是哪里？")
+
+        self.assertEqual(reply.content, "巴黎")
+        self.assertIsInstance(reply.usage, ChatUsage)
+        self.assertEqual(reply.usage.input_tokens, 20)
+        self.assertEqual(reply.usage.output_tokens, 2)
+        self.assertEqual(reply.usage.cache_input_tokens, 8)
+        self.assertGreaterEqual(reply.usage.time, 0)
+
+    async def test_finish_reasons(self) -> None:
+        """有部分文本时，保留文本并区分长度限制和内容过滤。"""
+        for reason, expected in (
+            ("length", FinishedReason.LENGTH),
+            ("content_filter", FinishedReason.CONTENT_FILTER),
+            ("sensitive", FinishedReason.CONTENT_FILTER),
+        ):
+            with self.subTest(reason=reason):
+                self.response["choices"][0]["finish_reason"] = reason
+                reply = await self.agent.reply("法国的首都是哪里？")
+                self.assertIs(reply.finished_reason, expected)
+                self.assertEqual(reply.content, "巴黎")
+
+    async def test_reply_without_text(self) -> None:
+        """候选列表为空或回复没有文本时，明确报告错误。"""
+        empty_choice = {
+            "index": 0,
+            "message": {"role": "assistant", "content": None},
+            "finish_reason": "stop",
+        }
+        for choices in ([], [empty_choice]):
+            with self.subTest(choices=choices):
+                self.response["choices"] = choices
+                with self.assertRaisesRegex(ValueError, "没有返回回复文本"):
+                    await self.agent.reply("法国的首都是哪里？")

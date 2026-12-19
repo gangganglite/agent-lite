@@ -23,6 +23,7 @@ async def main(question: str | None) -> None:
     agent = Agent(name="助手", system_prompt="请用中文简短回答。", model=model)
     reply = await agent.reply(question or "你好，请简单介绍一下自己。")
     print(f"{agent.name}：{reply}")
+    print(f"{agent.name}：{reply.content}")
 
 
 if __name__ == "__main__":
