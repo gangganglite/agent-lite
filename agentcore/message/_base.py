@@ -1,0 +1,207 @@
+from typing import Literal, Sequence
+
+from pydantic import BaseModel, Field
+
+from agentcore._utils._common import _generate_id, _generate_timestamp
+from agentcore.message._block import TextBlock
+
+
+def _join_text_blocks(
+    content: Sequence[TextBlock],
+    separator: str = "\n",
+) -> str:
+    """Separate independent text blocks and join continuations verbatim."""
+    parts = []
+    for block in content:
+        if isinstance(block, TextBlock):
+            if parts and not block.continues_text:
+                parts.append(separator)
+            parts.append(block.text)
+    return "".join(parts)
+
+def _to_blocks(
+    content: str | list[TextBlock],
+) -> list[TextBlock]:
+
+    if isinstance(content, str):
+        return [TextBlock(text=content)]
+
+    return content
+
+
+class Msg(BaseModel):
+    """The message class in AgentScope, responsible for information storage
+    and transmission among different agents."""
+
+    # =========================================================================
+    # The fields that will be fed into the context
+    # =========================================================================
+
+    name: str
+    """The name of the sender."""
+    content: list[TextBlock]
+    """The message content as a list of content blocks."""
+    role: Literal["user", "assistant", "system"]
+    """The role of the sender."""
+    id: str = Field(default_factory=_generate_id)
+    """The message identifier."""
+
+    created_at: str = Field(default_factory=_generate_timestamp)
+    """The creation time of the message"""
+
+    finished_at: str | None = Field(default=None)
+    """The finished time of the message"""
+
+
+    def get_text_content(self, separator: str = "\n") -> str:
+        """Join all top-level TextBlocks, returning "" if none are present.
+
+        Use ``has_content_blocks("text")`` to distinguish missing text
+        blocks from text blocks containing empty strings.
+        """
+        return _join_text_blocks(self.content, separator)
+
+
+def UserMsg(
+    name: str,
+    content: str | list[TextBlock],
+    created_at: str | None = None,
+    finished_at: str | None = None,
+    id: str | None = None,
+) -> Msg:
+    """Create a user message with role ``"user"``.
+
+    Args:
+        name (`str`):
+            The name of the sender.
+        content (`str | list[TextBlock | DataBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Only :class:`TextBlock` and
+            :class:`DataBlock` are allowed for user messages.
+        metadata (`dict | None`, optional):
+            Arbitrary key-value metadata attached to the message. Defaults to
+            an empty dict when not provided.
+        created_at (`str | None`, optional):
+            ISO-format timestamp for when the message was created. Defaults to
+            the current time when not provided.
+        finished_at (`str | None`, optional):
+            ISO-format timestamp for when the message was finished. Defaults to
+            the same value as ``created_at`` when not provided.
+        finished_reason (`ReplyFinishedReason | None`, optional):
+            The reason the message was finished. Defaults to ``None`` when not
+            provided.
+        id (`str | None`, optional):
+            A unique identifier for the message. A random UUID hex string is
+            generated when not provided.
+
+    Returns:
+        `Msg`:
+            A :class:`Msg` instance with ``role="user"``.
+    """
+    created_at = created_at or _generate_timestamp()
+    if finished_at is None:
+        finished_at = created_at
+    return Msg(
+        name=name,
+        content=_to_blocks(content),
+        role="user",
+        created_at=created_at,
+        finished_at=finished_at,
+        id=id or _generate_id(),
+    )
+
+def AssistantMsg(
+    name: str,
+    content: str | list[TextBlock],
+    created_at: str | None = None,
+    finished_at: str | None = None,
+    id: str | None = None,
+) -> Msg:
+    """Create a user message with role ``"user"``.
+
+    Args:
+        name (`str`):
+            The name of the sender.
+        content (`str | list[TextBlock | DataBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Only :class:`TextBlock` and
+            :class:`DataBlock` are allowed for user messages.
+        metadata (`dict | None`, optional):
+            Arbitrary key-value metadata attached to the message. Defaults to
+            an empty dict when not provided.
+        created_at (`str | None`, optional):
+            ISO-format timestamp for when the message was created. Defaults to
+            the current time when not provided.
+        finished_at (`str | None`, optional):
+            ISO-format timestamp for when the message was finished. Defaults to
+            the same value as ``created_at`` when not provided.
+        finished_reason (`ReplyFinishedReason | None`, optional):
+            The reason the message was finished. Defaults to ``None`` when not
+            provided.
+        id (`str | None`, optional):
+            A unique identifier for the message. A random UUID hex string is
+            generated when not provided.
+
+    Returns:
+        `Msg`:
+            A :class:`Msg` instance with ``role="user"``.
+    """
+    created_at = created_at or _generate_timestamp()
+    if finished_at is None:
+        finished_at = created_at
+    return Msg(
+        name=name,
+        content=_to_blocks(content),
+        role="assistant",
+        created_at=created_at,
+        finished_at=finished_at,
+        id=id or _generate_id(),
+    )
+
+def SystemMsg(
+    name: str,
+    content: str | list[TextBlock],
+    created_at: str | None = None,
+    finished_at: str | None = None,
+    id: str | None = None,
+) -> Msg:
+    """Create a user message with role ``"user"``.
+
+    Args:
+        name (`str`):
+            The name of the sender.
+        content (`str | list[TextBlock | DataBlock]`):
+            The message content. A plain string will be automatically wrapped
+            in a :class:`TextBlock`. Only :class:`TextBlock` and
+            :class:`DataBlock` are allowed for user messages.
+        metadata (`dict | None`, optional):
+            Arbitrary key-value metadata attached to the message. Defaults to
+            an empty dict when not provided.
+        created_at (`str | None`, optional):
+            ISO-format timestamp for when the message was created. Defaults to
+            the current time when not provided.
+        finished_at (`str | None`, optional):
+            ISO-format timestamp for when the message was finished. Defaults to
+            the same value as ``created_at`` when not provided.
+        finished_reason (`ReplyFinishedReason | None`, optional):
+            The reason the message was finished. Defaults to ``None`` when not
+            provided.
+        id (`str | None`, optional):
+            A unique identifier for the message. A random UUID hex string is
+            generated when not provided.
+
+    Returns:
+        `Msg`:
+            A :class:`Msg` instance with ``role="user"``.
+    """
+    created_at = created_at or _generate_timestamp()
+    if finished_at is None:
+        finished_at = created_at
+    return Msg(
+        name=name,
+        content=_to_blocks(content),
+        role="system",
+        created_at=created_at,
+        finished_at=finished_at,
+        id=id or _generate_id(),
+    )

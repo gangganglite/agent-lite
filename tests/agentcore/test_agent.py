@@ -6,6 +6,7 @@ from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
+from agentcore.message import AssistantMsg, TextBlock, UserMsg
 from agentcore.model._deepseek._model import DeepSeekChatModel
 from agentcore.model._model_response import ChatResponse, FinishedReason
 from agentcore.model._model_usage import ChatUsage
@@ -62,6 +63,22 @@ class TestAgent(unittest.IsolatedAsyncioTestCase):
         self.assertIs(reply.is_last, True)
         self.assertIs(reply.finished_reason, FinishedReason.COMPLETED)
         self.assertIsNone(reply.usage)
+
+    async def test_model_formats_message_blocks(self) -> None:
+        """模型将多个文本块按顺序合并，并只发送角色和文本。"""
+        messages = [
+            AssistantMsg(name="助手", content="请问哪个国家？"),
+            UserMsg(name="小林", content=[TextBlock(text="法国"), TextBlock(text="首都")]),
+        ]
+        await self.agent.model(messages=messages)
+
+        self.assertEqual(
+            self.requests[0]["messages"],
+            [
+                {"role": "assistant", "content": "请问哪个国家？"},
+                {"role": "user", "content": "法国\n首都"},
+            ],
+        )
 
     async def test_reply_with_usage(self) -> None:
         """将模型返回的 Token 用量和缓存命中数解析为 ChatUsage。"""

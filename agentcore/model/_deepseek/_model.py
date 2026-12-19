@@ -6,6 +6,7 @@ from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion
 
 from agentcore.credential import DeepSeekCredential
+from agentcore.message import Msg
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse
 from agentcore.model._model_usage import ChatUsage
@@ -27,12 +28,18 @@ class DeepSeekChatModel(ChatModelBase):
             http_client=http_client,
         )
 
-    async def _call_api(self, model_name: str, messages: list[dict[str, str]]) -> ChatResponse:
+    async def _call_api(self, model_name: str, messages: list[Msg]) -> ChatResponse:
         start_datetime = datetime.now()
-
+        formatted_messages = [
+            {
+                "role": msg.role,
+                "content": msg.get_text_content(),
+            }
+            for msg in messages
+        ]
         response = await self.client.chat.completions.create(
             model=model_name,
-            messages=messages,
+            messages=formatted_messages,
             stream=False,
         )
         if not response.choices or not response.choices[0].message.content:
