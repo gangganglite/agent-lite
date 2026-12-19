@@ -1,0 +1,12 @@
+[project]
+name = "agent-lite"
+version = "0.1.0"
+description = "支持 DeepSeek 单轮文本对话的轻量 Agent"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "dotenv>=0.9.9",
+    "httpx2>=2.18.1",
+    "openai>=3.72.0",
+    "pydantic>=2.14.4",
+]
