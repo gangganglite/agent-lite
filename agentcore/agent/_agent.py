@@ -1,8 +1,11 @@
+from mailbox import Message
 from typing import AsyncIterator
 
 from agentcore.message import SystemMsg, UserMsg, Msg, AssistantMsg
+from agentcore.message._base import MessageUsage
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse
+from agentcore.model._model_usage import ChatUsage
 from agentcore.state._state import AgentState
 
 
@@ -13,7 +16,8 @@ class Agent:
         self.model = model
         self.state = AgentState()
 
-    async def reply(self, inputs: str) -> ChatResponse:
+
+    async def reply(self, inputs: str) -> Msg:
         """每次调用只发送系统提示词和当前问题。"""
         # 1. 创建用户消息
         user_msg = UserMsg(
@@ -28,10 +32,8 @@ class Agent:
         response = await self.model(messages=messages)
 
         # 4. 保存上下文
-        self._save_to_context(user_msg, response)
-
-        # 5. 返回结果
-        return response
+        res = self._save_to_context(user_msg, response)
+        return res
 
     async def reply_stream(self,inputs: str) -> AsyncIterator[ChatResponse]:
         user_msg = UserMsg(
@@ -74,7 +76,7 @@ class Agent:
             self,
             user_msg: Msg,
             response: ChatResponse,
-    ) -> None:
+    ) -> Msg:
         assistant_msg = AssistantMsg(
             name=self.name,
             content=response.content,
@@ -85,3 +87,24 @@ class Agent:
         # 所以这块的实现待调整
         self.state.append_context(user_msg)
         self.state.append_context(assistant_msg)
+
+        usage = response.usage
+        msg_usage = (
+            MessageUsage(
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cache_input_tokens=usage.cache_input_tokens or 0,
+                cache_creation_input_tokens=(
+                        usage.cache_creation_input_tokens or 0
+                ),
+            )
+            if usage is not None
+            else None
+        )
+        if msg_usage is not None:
+            reply = self.state.get_reply_message(self.name)
+            assert reply is not None
+            reply.append_usage(msg_usage)
+
+
+        return assistant_msg

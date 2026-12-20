@@ -1,4 +1,4 @@
-from typing import Literal, Sequence
+from typing import Literal, Sequence, Self
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,19 @@ def _to_blocks(
 
     return content
 
+class MessageUsage(BaseModel):
+    """The token usage information of a message."""
+
+    input_tokens: int
+    """The number of input tokens."""
+    output_tokens: int
+    """The number of output tokens."""
+    cache_input_tokens: int = 0
+    """The number of input tokens read from the prompt cache."""
+    cache_creation_input_tokens: int = 0
+    """The number of input tokens used to create the prompt cache."""
+
+
 
 class Msg(BaseModel):
     """The message class in AgentScope, responsible for information storage
@@ -52,6 +65,9 @@ class Msg(BaseModel):
     finished_at: str | None = Field(default=None)
     """The finished time of the message"""
 
+    usage: MessageUsage | None = Field(default=None)
+    """The token usage information of the message"""
+
     def get_text_content(self, separator: str = "\n") -> str:
         """Join all top-level TextBlocks, returning "" if none are present.
 
@@ -66,6 +82,28 @@ class Msg(BaseModel):
             for block in self.content
             if isinstance(block, ToolCallBlock)
         ]
+
+    def append_usage(self, usage: MessageUsage) -> Self:
+        """Accumulate the token usage of one model call into this message.
+
+        The message keeps a copy of ``usage``, so the object handed over by
+        the caller is never adopted and keeps its own value.
+
+        Args:
+            usage (`Usage`):
+                The token usage to be accumulated.
+        """
+        if self.usage is None:
+            self.usage = usage.model_copy()
+        else:
+            self.usage.input_tokens += usage.input_tokens
+            self.usage.output_tokens += usage.output_tokens
+            self.usage.cache_input_tokens += usage.cache_input_tokens
+            self.usage.cache_creation_input_tokens += (
+                usage.cache_creation_input_tokens
+            )
+        return self
+
 
 def UserMsg(
     name: str,
@@ -118,7 +156,7 @@ def UserMsg(
 
 def AssistantMsg(
     name: str,
-    content: str | list[ContentBlock],
+    content: str | Sequence[ContentBlock],
     created_at: str | None = None,
     finished_at: str | None = None,
     id: str | None = None,

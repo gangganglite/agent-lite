@@ -4,6 +4,7 @@ from typing import AsyncIterator
 from agentcore._utils._common import _generate_id
 from agentcore.message import Msg
 from agentcore.model._model_response import ChatResponse, FinishedReason
+from agentcore.model.utils import _StreamAccumulator
 
 
 class ChatModelBase(ABC):
@@ -23,7 +24,7 @@ class ChatModelBase(ABC):
         messages: list[Msg],
     ) -> AsyncIterator[ChatResponse]:
 
-        content_parts = []
+        acc_res = _StreamAccumulator()
         usage = None
         response_id = _generate_id()
         finished_reason = FinishedReason.COMPLETED
@@ -32,28 +33,16 @@ class ChatModelBase(ABC):
                 model_name=self.model,
                 messages=messages,
         ):
-            response_id = chunk.id
+            # 先累计，再返回chunk,因为有些没有内容的块，可能有其他的信息
+            acc_res.append_chat_response(chunk)
+            acc_res.id = chunk.id
 
-            if chunk.usage is not None:
-                usage = chunk.usage
+            if not chunk.content:
+                continue
 
-            if chunk.finished_reason != FinishedReason.COMPLETED:
-                finished_reason = chunk.finished_reason
+            yield chunk
 
-            if chunk.content:
-                content_parts.append(chunk.content)
-                yield chunk
-
-        if not content_parts:
-            raise ValueError("模型没有返回回复文本")
-
-        yield ChatResponse(
-            id=response_id,
-            content="".join(content_parts),
-            is_last=True,
-            usage=usage,
-            finished_reason=finished_reason,
-        )
+        yield acc_res.build()
 
     @abstractmethod
     def _stream_api(

@@ -1,9 +1,10 @@
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Literal, Any, Sequence, Self
+from typing import Literal, Any, Sequence, Self, List
 
 from agentcore._utils._common import _generate_id, _generate_timestamp
 from agentcore._utils._mixin import DictMixin
+from agentcore.message._base import _join_text_blocks
 from agentcore.message._block import (
     ContentBlock,
     ResponseBlock,
@@ -31,7 +32,7 @@ class FinishedReason(StrEnum):
 class ChatResponse(DictMixin):
     """The response of chat models."""
 
-    content: Sequence[ResponseBlock]
+    content: List[ResponseBlock]
     """The content of the chat response, which can include text blocks,
     tool use blocks, or thinking blocks."""
 
@@ -119,6 +120,13 @@ class ChatResponse(DictMixin):
         name: str,
         input: str,
     ) -> Self:
+        '''
+        每次可能获取到的是一部分，因此最后需要累积或者创建新的
+        :param block_id:
+        :param name:
+        :param input:
+        :return:
+        '''
 
         for block in self.content:
 
@@ -139,3 +147,47 @@ class ChatResponse(DictMixin):
         )
 
         return self
+
+    def append_chat_response(
+        self,
+        response: Self,
+    ) -> Self:
+
+        for block in response.content:
+
+            if isinstance(block, TextBlock):
+
+                self.append_text(
+                    text=block.text,
+                    block_id=block.id,
+                )
+
+            elif isinstance(block, ThinkingBlock):
+
+                self.append_thinking(
+                    thinking=block.thinking,
+                    block_id=block.id,
+                )
+
+            elif isinstance(block, ToolCallBlock):
+
+                self.append_tool_call(
+                    block_id=block.id,
+                    name=block.name,
+                    input=block.input,
+                )
+
+        if response.usage is not None:
+            self.usage = response.usage
+
+        return self
+
+    def get_text_content(
+        self,
+        separator: str = "\n",
+    ) -> str:
+
+        return _join_text_blocks(
+            self.content,
+            separator,
+        )

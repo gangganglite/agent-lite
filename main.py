@@ -7,15 +7,30 @@ from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
+from agentcore.message import Msg
 from agentcore.model._deepseek._model import DeepSeekChatModel
+
+
+def print_usage(reply: Msg | None) -> None:
+    """模型提供用量时，在回复下方显示本轮 Token 统计。"""
+    if reply is None or reply.usage is None:
+        return
+
+    usage = reply.usage
+    print(
+        f"本轮 Token：输入 {usage.input_tokens}（缓存命中 {usage.cache_input_tokens}）"
+        f" | 输出 {usage.output_tokens} | 合计 {usage.input_tokens + usage.output_tokens}"
+    )
 
 
 def main() -> None:
     dotenv.load_dotenv()
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip()
+    if not api_key:
+        raise SystemExit("请在 .env 或环境变量中设置 DEEPSEEK_API_KEY")
 
     credential = DeepSeekCredential(api_key=SecretStr(api_key))
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "").strip()
     if base_url:
         credential.base_url = base_url
 
@@ -43,7 +58,8 @@ def main() -> None:
                 except ValueError as error:
                     print(f"回复解析失败：{error}")
                 else:
-                    print(f"{agent.name}：{reply.content}")
+                    print(f"{agent.name}：{reply.get_text_content()}")
+                    print_usage(reply)
         except (EOFError, KeyboardInterrupt):
             print()
         finally:

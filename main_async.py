@@ -8,7 +8,9 @@ from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
+from agentcore.message import TextBlock
 from agentcore.model._deepseek._model import DeepSeekChatModel
+from main import print_usage
 
 
 async def print_stream(agent: Agent, question: str) -> None:
@@ -16,10 +18,13 @@ async def print_stream(agent: Agent, question: str) -> None:
     print(f"{agent.name}：", end="", flush=True)
     try:
         async for chunk in agent.reply_stream(question):
-            print(chunk.content, end="", flush=True)
-            # print("-")
+            for block in chunk.content:
+                if isinstance(block, TextBlock):
+                    print(block.text, end="", flush=True)
     finally:
         print()
+
+    print_usage(agent.state.get_reply_message(agent.name))
 
 
 def main() -> None:
