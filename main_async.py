@@ -17,7 +17,7 @@ async def print_stream(agent: Agent, question: str) -> None:
     try:
         async for chunk in agent.reply_stream(question):
             print(chunk.content, end="", flush=True)
-            print("-")
+            # print("-")
     finally:
         print()
 
