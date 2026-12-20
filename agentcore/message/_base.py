@@ -3,11 +3,11 @@ from typing import Literal, Sequence
 from pydantic import BaseModel, Field
 
 from agentcore._utils._common import _generate_id, _generate_timestamp
-from agentcore.message._block import TextBlock
+from agentcore.message._block import TextBlock, ContentBlock, ToolCallBlock
 
 
 def _join_text_blocks(
-    content: Sequence[TextBlock],
+    content: Sequence[ContentBlock],
     separator: str = "\n",
 ) -> str:
     """Separate independent text blocks and join continuations verbatim."""
@@ -19,10 +19,10 @@ def _join_text_blocks(
             parts.append(block.text)
     return "".join(parts)
 
-def _to_blocks(
-    content: str | list[TextBlock],
-) -> list[TextBlock]:
 
+def _to_blocks(
+    content: str | Sequence[ContentBlock],
+) -> Sequence[ContentBlock]:
     if isinstance(content, str):
         return [TextBlock(text=content)]
 
@@ -39,7 +39,7 @@ class Msg(BaseModel):
 
     name: str
     """The name of the sender."""
-    content: list[TextBlock]
+    content: list[ContentBlock]
     """The message content as a list of content blocks."""
     role: Literal["user", "assistant", "system"]
     """The role of the sender."""
@@ -52,7 +52,6 @@ class Msg(BaseModel):
     finished_at: str | None = Field(default=None)
     """The finished time of the message"""
 
-
     def get_text_content(self, separator: str = "\n") -> str:
         """Join all top-level TextBlocks, returning "" if none are present.
 
@@ -61,6 +60,12 @@ class Msg(BaseModel):
         """
         return _join_text_blocks(self.content, separator)
 
+    def get_tool_calls(self) -> list[ToolCallBlock]:
+        return [
+            block
+            for block in self.content
+            if isinstance(block, ToolCallBlock)
+        ]
 
 def UserMsg(
     name: str,
@@ -110,9 +115,10 @@ def UserMsg(
         id=id or _generate_id(),
     )
 
+
 def AssistantMsg(
     name: str,
-    content: str | list[TextBlock],
+    content: str | list[ContentBlock],
     created_at: str | None = None,
     finished_at: str | None = None,
     id: str | None = None,
@@ -157,6 +163,7 @@ def AssistantMsg(
         finished_at=finished_at,
         id=id or _generate_id(),
     )
+
 
 def SystemMsg(
     name: str,
