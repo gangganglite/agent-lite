@@ -1,9 +1,10 @@
-from typing import Literal, Sequence, Self
+from typing import Literal, Sequence, Self, List
 
 from pydantic import BaseModel, Field
 
 from agentcore._utils._common import _generate_id, _generate_timestamp
 from agentcore.message._block import TextBlock, ContentBlock, ToolCallBlock
+from agentcore.types._reply import ReplyFinishedReason
 
 
 def _join_text_blocks(
@@ -21,8 +22,8 @@ def _join_text_blocks(
 
 
 def _to_blocks(
-    content: str | Sequence[ContentBlock],
-) -> Sequence[ContentBlock]:
+    content: str | List[ContentBlock],
+) -> List[ContentBlock]:
     if isinstance(content, str):
         return [TextBlock(text=content)]
 
@@ -67,6 +68,11 @@ class Msg(BaseModel):
 
     usage: MessageUsage | None = Field(default=None)
     """The token usage information of the message"""
+
+    finished_reason: ReplyFinishedReason | None = Field(default=None)
+    """Msg 还可以表示用户消息、系统消息，因此有些msg的finished_reason为None
+    Terminal reason of this reply, including output-length truncation.
+    ``None`` until the reply ends."""
 
     def get_text_content(self, separator: str = "\n") -> str:
         """Join all top-level TextBlocks, returning "" if none are present.
@@ -156,10 +162,11 @@ def UserMsg(
 
 def AssistantMsg(
     name: str,
-    content: str | Sequence[ContentBlock],
+    content: str | List[ContentBlock],
     created_at: str | None = None,
     finished_at: str | None = None,
     id: str | None = None,
+    finished_reason: ReplyFinishedReason | None = None
 ) -> Msg:
     """Create a user message with role ``"user"``.
 
@@ -200,6 +207,7 @@ def AssistantMsg(
         created_at=created_at,
         finished_at=finished_at,
         id=id or _generate_id(),
+        finished_reason=finished_reason,
     )
 
 

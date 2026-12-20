@@ -12,14 +12,16 @@ from agentcore.model._deepseek._model import DeepSeekChatModel
 
 
 def print_usage(reply: Msg | None) -> None:
-    """模型提供用量时，在回复下方显示本轮 Token 统计。"""
+    """模型提供用量时，在回复下方显示结束原因和本轮 Token 统计。"""
     if reply is None or reply.usage is None:
         return
 
     usage = reply.usage
     print(
-        f"本轮 Token：输入 {usage.input_tokens}（缓存命中 {usage.cache_input_tokens}）"
+        f"本轮 Token："
+        f" | 输入 {usage.input_tokens}（缓存命中 {usage.cache_input_tokens}）"
         f" | 输出 {usage.output_tokens} | 合计 {usage.input_tokens + usage.output_tokens}"
+        f"结束原因: {reply.finished_reason or '未知'}"
     )
 
 

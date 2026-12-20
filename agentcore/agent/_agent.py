@@ -1,12 +1,20 @@
 from mailbox import Message
 from typing import AsyncIterator
 
-from agentcore.message import SystemMsg, UserMsg, Msg, AssistantMsg
+from agentcore.message import (
+    SystemMsg,
+    UserMsg,
+    Msg,
+    AssistantMsg,
+    ToolCallBlock,
+    TextBlock,
+)
 from agentcore.message._base import MessageUsage
 from agentcore.model._base import ChatModelBase
-from agentcore.model._model_response import ChatResponse
+from agentcore.model._model_response import ChatResponse, FinishedReason
 from agentcore.model._model_usage import ChatUsage
 from agentcore.state._state import AgentState
+from agentcore.types._reply import ReplyFinishedReason
 
 
 class Agent:
@@ -77,17 +85,53 @@ class Agent:
             user_msg: Msg,
             response: ChatResponse,
     ) -> Msg:
-        assistant_msg = AssistantMsg(
-            name=self.name,
-            content=response.content,
+
+        # 1. 获取模型响应内容
+        content = response.content
+        # 2. 处理结束原因
+        if response.finished_reason == FinishedReason.LENGTH:
+            finished_reason = ReplyFinishedReason.LENGTH
+
+            content = [
+                block
+                for block in content
+                if not isinstance(block, ToolCallBlock)
+            ]
+
+        elif response.finished_reason == FinishedReason.INTERRUPTED:
+            finished_reason = ReplyFinishedReason.INTERRUPTED
+
+        else:
+            finished_reason = ReplyFinishedReason.COMPLETED
+
+
+        # 3. 判断是否存在有效回复
+        has_text = any(
+            isinstance(block, TextBlock)
+            and block.text.strip()
+                for block in content
         )
+
+        has_tool_call = any(
+            isinstance(block, ToolCallBlock)
+                for block in content
+        )
+
+        if not has_text and not has_tool_call:
+            raise ValueError("模型没有返回有效的回复内容")
+
 
         #todo: 为什么成对保存消息?这样当模型失败的时候，不会导致出现多个user消息的情况
         # 但是在使用codex的过程中，如果用户消息的某次响应失败后，用户发继续时可以知道之前的消息的
         # 所以这块的实现待调整
+        assistant_msg = AssistantMsg(
+            name=self.name,
+            content=response.content,
+            finished_reason=finished_reason,
+        )
         self.state.append_context(user_msg)
         self.state.append_context(assistant_msg)
-
+        # 5. 统计 Token
         usage = response.usage
         msg_usage = (
             MessageUsage(
