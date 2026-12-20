@@ -1,3 +1,5 @@
+from typing import AsyncIterator
+
 from agentcore.message import SystemMsg, UserMsg, Msg, AssistantMsg
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse
@@ -31,6 +33,22 @@ class Agent:
         # 5. 返回结果
         return response
 
+    async def reply_stream(self,inputs: str) -> AsyncIterator[ChatResponse]:
+        user_msg = UserMsg(
+            name="user",
+            content=inputs,
+        )
+
+        messages = self._prepare_model_input(user_msg)
+
+        async for response in self.model.stream(
+                messages=messages,
+        ):
+            if response.is_last:
+                self._save_to_context(user_msg, response)
+            else:
+                yield response
+
     def _prepare_model_input(
             self,
             user_msg: Msg,
@@ -47,6 +65,10 @@ class Agent:
         messages.append(user_msg)
 
         return messages
+
+
+
+
 
     def _save_to_context(
             self,
