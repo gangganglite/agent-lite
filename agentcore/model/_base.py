@@ -23,6 +23,12 @@ class ChatModelBase(ABC):
         self,
         messages: list[Msg],
     ) -> AsyncIterator[ChatResponse]:
+        '''
+        逐个接收返回的chunk,每次接收到textblock的时候给上层返回
+        同时通过acc_res 接收所有的chunk,在最后一次性返回（并增加is_last的标识）。
+        :param messages:
+        :return:
+        '''
 
         acc_res = _StreamAccumulator()
         usage = None
@@ -33,7 +39,7 @@ class ChatModelBase(ABC):
                 model_name=self.model,
                 messages=messages,
         ):
-            # 先累计，再返回chunk,因为有些没有内容的块，可能有其他的信息
+            # 先累积，再返回chunk,因为有些没有内容的块，可能有其他的信息
             acc_res.append_chat_response(chunk)
             acc_res.id = chunk.id
 

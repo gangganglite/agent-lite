@@ -35,7 +35,7 @@ async def _iter_chat_choices(
     该函数可以解决一些问题：
     - 意外中断：流结束了，但是没有收到 finish_reason，可能导致不完整的回答被当作完整回答保存。
     - 多个候选响应：只处理 index == 0 的候选响应。
-    - 结束后的数据：收到结束标志后，继续接收 usage，同时忽略后续的内容增量。
+    - 结束后的数据：收到结束标志后，可以继续接收 usage，同时忽略后续的内容增量。
     """
     finished = False
     async for chunk in stream:

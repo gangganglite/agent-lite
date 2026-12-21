@@ -63,6 +63,11 @@ class Agent:
             self,
             user_msg: Msg,
     ) -> list[Msg]:
+        '''
+        把系统提示词放到state的完整上下文中（索引0的位置），并且把用户最新输入，放到最后
+        :param user_msg:
+        :return:
+        '''
         messages = [
             SystemMsg(
                 name="system",

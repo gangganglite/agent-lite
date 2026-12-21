@@ -166,14 +166,8 @@ class DeepSeekChatModel(ChatModelBase):
                     usage = ChatUsage(
                         input_tokens=u.prompt_tokens or 0,
                         output_tokens=u.completion_tokens or 0,
-                        time=(
-                                datetime.now() - start_datetime
-                        ).total_seconds(),
-                        cache_input_tokens=getattr(
-                            u,
-                            "prompt_cache_hit_tokens",
-                            0,
-                        ) or 0,
+                        time=(datetime.now() - start_datetime).total_seconds(),
+                        cache_input_tokens=getattr(u,"prompt_cache_hit_tokens",0) or 0,
                     )
 
                 if choice is None:
