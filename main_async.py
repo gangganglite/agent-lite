@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 
 import dotenv
@@ -8,10 +9,19 @@ from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
 from agentcore.credential import DeepSeekCredential
-from agentcore.message import TextBlock, ToolCallBlock
+from agentcore.event._event import (
+    ModelCallEndEvent,
+    ModelCallStartEvent,
+    ModelDeltaEvent,
+    ReplyEndEvent,
+    ReplyStartEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
+)
+from agentcore.message import Msg
+from agentcore.middleware._timing import TimingMiddleware
 from agentcore.model._deepseek._model import DeepSeekChatModel
 from agentcore.tool import FunctionTool, Toolkit
-from main import print_usage
 
 
 def add(a: int, b: int) -> int:
@@ -25,27 +35,73 @@ def multiply(a: int, b: int) -> int:
 
 
 async def print_stream(agent: Agent, question: str) -> None:
-    """逐段显示回复，完整消息由 Agent 保存到上下文。"""
-    printed_tool_calls: set[str] = set()
-    print(f"{agent.name}：", end="", flush=True)
-    try:
-        async for chunk in agent.reply_stream(question):
-            for block in chunk.content:
-                if isinstance(block, TextBlock):
-                    print(block.text, end="", flush=True)
-    finally:
-        print()
+    """实时展示事件，正文只打印增量，最终消息只用于汇总用量。"""
+    last_text = ""
 
-    reply = agent.state.get_reply_message(agent.name)
-    if reply is not None:
-        for block in reply.content:
-            if isinstance(block, ToolCallBlock) and block.id not in printed_tool_calls:
-                printed_tool_calls.add(block.id)
+    def finish_text() -> None:
+        nonlocal last_text
+        if last_text and not last_text.endswith("\n"):
+            print()
+        last_text = ""
+
+    # 计时日志会早于 ModelCallEndEvent 到达，先结束正在输出的正文行。
+    class TimingHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            finish_text()
+            print(f"[计时] {record.getMessage()}", flush=True)
+
+    logger = logging.getLogger(TimingMiddleware.__module__)
+    handler = TimingHandler()
+    old_level, old_propagate = logger.level, logger.propagate
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        async for item in agent.reply_stream(question, yield_final_msg=True):
+            if isinstance(item, ModelDeltaEvent):
+                text = item.chunk.get_text_content()
+                if text:
+                    if not last_text:
+                        print(f"{agent.name}：", end="")
+                    print(text, end="", flush=True)
+                    last_text = text
+                continue
+
+            finish_text()
+
+            if isinstance(item, ReplyStartEvent):
+                print(f"[回复开始] {item.name}", flush=True)
+            elif isinstance(item, ModelCallStartEvent):
+                print(f"[模型开始 #{item.call_no}] {item.model_name}", flush=True)
+            elif isinstance(item, ModelCallEndEvent):
+                tokens = ""
+                if item.input_tokens or item.output_tokens:
+                    tokens = f" | 输入 {item.input_tokens} | 输出 {item.output_tokens}"
                 print(
-                    f"\n调用工具 {block.name}，正在执行……",
+                    f"[模型结束 #{item.call_no}] {item.finished_reason or '请求失败'}{tokens}",
                     flush=True,
                 )
-    print_usage(reply)
+            elif isinstance(item, ToolResultStartEvent):
+                print(
+                    f"[工具开始] 调用工具 {item.tool_call_name}，正在执行……", flush=True
+                )
+            elif isinstance(item, ToolResultEndEvent):
+                status = "成功" if item.success else "失败"
+                print(f"[工具结束] {item.tool_call_name} 执行{status}", flush=True)
+            elif isinstance(item, ReplyEndEvent):
+                print(f"[回复结束] 结束原因：{item.finished_reason}")
+            elif isinstance(item, Msg) and item.usage is not None:
+                usage = item.usage
+                print(
+                    f"本轮 Token：输入 {usage.input_tokens}（缓存命中 {usage.cache_input_tokens}）"
+                    f" | 输出 {usage.output_tokens} | 合计 {usage.input_tokens + usage.output_tokens}"
+                )
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(old_level)
+        logger.propagate = old_propagate
+        handler.close()
+        finish_text()
 
 
 def main() -> None:
@@ -75,6 +131,7 @@ def main() -> None:
             ),
             model=model,
             toolkit=toolkit,
+            middlewares=[TimingMiddleware()],
         )
 
         print(
@@ -94,8 +151,10 @@ def main() -> None:
                 except (EOFError, httpx2.TransportError):
                     print("连接中断，本轮未保存。请重新提问。")
                 except APIError as error:
-                    print(f"模型请求失败（{type(error).__name__}），请检查配置或稍后重试。")
-                except ValueError as error:
+                    print(
+                        f"模型请求失败（{type(error).__name__}），请检查配置或稍后重试。"
+                    )
+                except (ValueError, RuntimeError) as error:
                     print(f"回复解析失败：{error}")
         except (EOFError, KeyboardInterrupt):
             print()

@@ -1,6 +1,18 @@
 import json
-from typing import AsyncIterator, Any
+from contextlib import aclosing
+from typing import AsyncIterator, Any, AsyncGenerator
 
+from agentcore._utils._common import _generate_id, _generate_timestamp
+from agentcore.event._event import (
+    AgentEvent,
+    ReplyStartEvent,
+    ModelCallStartEvent,
+    ModelDeltaEvent,
+    ModelCallEndEvent,
+    ToolResultStartEvent,
+    ToolResultEndEvent,
+    ReplyEndEvent,
+)
 from agentcore.message import (
     SystemMsg,
     UserMsg,
@@ -10,6 +22,7 @@ from agentcore.message import (
     TextBlock, ToolResultBlock,
 )
 from agentcore.message._base import MessageUsage
+from agentcore.middleware._base import ModelStream, MiddlewareBase
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse, FinishedReason
 from agentcore.state._state import AgentState
@@ -25,6 +38,7 @@ class Agent:
         model: ChatModelBase,
         toolkit: Toolkit | None = None,
         max_iters: int = 5,
+        middlewares: list[MiddlewareBase] | None = None,
     ) -> None:
         if max_iters < 1:
             raise ValueError("max_iters 必须大于 0")
@@ -35,352 +49,212 @@ class Agent:
         self.state = AgentState()
         self.toolkit = toolkit if toolkit is not None else Toolkit()
         self.max_iters = max_iters
+        self.middlewares = list(middlewares or [])
+
 
     async def reply(self, inputs: str) -> Msg:
-        """每次调用只发送系统提示词和当前问题。"""
-        # 1. 创建用户消息
-        user_msg = UserMsg(
-            name="user",
-            content=inputs,
-        )
+        """沿用原来的非流式入口。"""
+        async with aclosing(self._reply(inputs, stream=False)) as source:
+            async for item in source:
+                if isinstance(item, Msg):
+                    return item
+        raise RuntimeError("没有生成最终消息")
 
-        # 2. 组装模型输入
-        model_input = await self._prepare_model_input(user_msg)
+    async def reply_stream(
+        self,
+        inputs: str,
+        yield_final_msg: bool = False,
+    ) -> AsyncGenerator[AgentEvent | Msg, None]:
+        """流式返回 Agent 执行过程中产生的事件。
 
-        # 3. 调用模型
-        response = await self.model(**model_input)
+        Args:
+            inputs: 用户输入。
+            yield_final_msg: 是否在最后返回完整的助手消息。
 
-        # 4. 保存上下文
-        assistant_msg = self._save_to_context(user_msg, response)
-        # LENGTH 等结束状态下，_save_to_context 可能已经移除工具调用
-        tool_calls = assistant_msg.get_tool_calls()
+        Yields:
+            AgentEvent: Agent 执行过程中产生的事件。
+            Msg: 最终完整回复，仅在 yield_final_msg=True 时返回。
+        """
 
-        await self._run_tool_loop(
-            assistant_msg=assistant_msg,
-            tool_calls=tool_calls,
-        )
+        async with aclosing(
+                self._reply(inputs, stream=True)
+        ) as source:
 
-        return assistant_msg
+            async for item in source:
 
-    async def reply_stream(self, inputs: str) -> AsyncIterator[ChatResponse]:
-        user_msg = UserMsg(
-            name="user",
-            content=inputs,
-        )
+                # 默认不返回最终的 Msg
+                if isinstance(item, Msg) and not yield_final_msg:
+                    continue
 
-        model_input = await self._prepare_model_input(user_msg)
-        assistant_msg = None
-        tool_calls: list[ToolCallBlock] = []
-        tool_rounds: int = 0
+                yield item
 
-        while True:
-            completed_response = None
-
-            async for response in self.model.stream(**model_input):
-                if response.is_last:
-                    completed_response = response
-                else:
-                    yield response
-
-            if completed_response is None:
-                raise RuntimeError("模型流结束时没有生成完整响应")
-
-
-            if assistant_msg is None:
-                assistant_msg = self._save_to_context(
-                    user_msg,
-                    completed_response,
-                )
-                tool_calls = assistant_msg.get_tool_calls()
+    def _call_model(self, *, stream: bool, **kwargs: Any) -> ModelStream:
+        """
+        1. 两种模式统一成可迭代的流。非流式只产生一条完整响应。
+        2. dispatch给最终的模型调用逐层添加中间件
+        """
+        async def invoke(**params: Any) -> ModelStream:
+            if stream:
+                async for chunk in self.model.stream(**params):
+                    yield chunk
             else:
-                tool_calls = self._append_model_response(
-                    assistant_msg,
-                    completed_response,
-                )
+                yield await self.model(**params)
 
+        def dispatch(index: int, params: dict[str, Any]) -> ModelStream:
+            if index == len(self.middlewares):
+                return invoke(**params)
 
-            if not tool_calls:
-                return
+            def next_handler(**changes: Any) -> ModelStream:
+                return dispatch(index + 1, {**params, **changes})
 
-            if tool_rounds >= self.max_iters:
-                message = (
-                    f"已达到工具调用轮数上限（{self.max_iters}），"
-                    "本轮结束。"
-                )
-
-                pending_ids = {tool_call.id for tool_call in tool_calls}
-                assistant_msg.content = [
-                    block
-                    for block in assistant_msg.content
-                    if not (
-                            isinstance(block, ToolCallBlock)
-                            and block.id in pending_ids
-                    )
-                ]
-
-                final_block = TextBlock(text=message)
-                assistant_msg.content.append(final_block)
-                assistant_msg.finished_reason = (
-                    ReplyFinishedReason.EXCEED_MAX_ITERS
-                )
-
-                yield ChatResponse(
-                    content=[final_block],
-                    is_last=False,
-                )
-                return
-
-            tool_rounds += 1
-
-            await self._execute_tool_calls(
-                assistant_msg=assistant_msg,
-                tool_calls=tool_calls,
+            return self.middlewares[index].on_model_call(
+                agent=self, input_kwargs=params, next_handler=next_handler,
             )
 
-            model_input = await self._prepare_followup_model_input()
+        return dispatch(0, kwargs)
 
-    async def _run_tool_loop(
-        self,
-        assistant_msg: Msg,
-        tool_calls: list[ToolCallBlock],
-    ) -> None:
-        """执行工具并请求模型，直到结束或达到迭代上限。"""
 
-        tool_rounds = 0
+    async def _reply(
+        self, inputs: str, *, stream: bool,
+    ) -> AsyncGenerator[AgentEvent | Msg, None]:
+        reply_id = _generate_id()
+        user = UserMsg(name="user", content=inputs)
+        answer = AssistantMsg(name=self.name, id=reply_id, content=[])
+        answer.finished_at = None
+        yield ReplyStartEvent(reply_id, self.name)
 
-        while tool_calls:
-            if tool_rounds >= self.max_iters:
-                message = (
-                    f"已达到工具调用轮数上限（{self.max_iters}），"
-                    "本轮结束。"
+        try:
+            # 一轮是一批工具。上限用完后仍允许一次模型请求生成最终文字。
+            for rounds in range(self.max_iters + 1):
+                kwargs = await self._prepare_model_input(user, answer)
+                number = rounds + 1
+                yield ModelCallStartEvent(reply_id, number, self.model.model)
+                final = None
+                try:
+                    async with aclosing(
+                            self._call_model(stream=stream, **kwargs)
+                    ) as source:
+                        async for chunk in source:
+                            if final is not None:
+                                raise RuntimeError("完整响应后又收到了其他数据")
+                            if chunk.is_last:
+                                final = chunk
+                            else:
+                                yield ModelDeltaEvent(reply_id, number, chunk)
+                    if final is None:
+                        raise RuntimeError("模型流缺少完整响应")
+                except Exception:
+                    yield ModelCallEndEvent(reply_id, number, None)
+                    raise
+
+                usage = final.usage
+                yield ModelCallEndEvent(
+                    reply_id, number, final.finished_reason,
+                    usage.input_tokens if usage else 0,
+                    usage.output_tokens if usage else 0,
                 )
-
-                pending_ids = {tool_call.id for tool_call in tool_calls}
-
-                assistant_msg.content = [
-                    block
-                    for block in assistant_msg.content
-                    if not (
-                            isinstance(block, ToolCallBlock)
-                            and block.id in pending_ids
-                    )
-                ]
-                assistant_msg.content.append(TextBlock(text=message))
-                assistant_msg.finished_reason = (
-                    ReplyFinishedReason.EXCEED_MAX_ITERS
+                calls = self._append_model_response(
+                    answer, final, at_limit=rounds == self.max_iters,
                 )
-                return
+                if not calls:
+                    if stream and answer.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS:
+                        notice = ChatResponse(
+                            content=[answer.content[-1]],
+                            is_last=False
+                        )
+                        yield ModelDeltaEvent(reply_id, number, notice)
+                    break
 
-            tool_rounds += 1
+                for call in calls:
+                    yield ToolResultStartEvent(reply_id, call.id, call.name)
+                    result, success = await self._execute_tool_call(call)
+                    answer.content.append(result)
+                    yield ToolResultEndEvent(reply_id, call.id, call.name, success)
 
-            await self._execute_tool_calls(
-                assistant_msg=assistant_msg,
-                tool_calls=tool_calls,
-            )
+        except Exception:
+            yield ReplyEndEvent(reply_id, ReplyFinishedReason.ERROR)
+            raise
 
-            model_input = await self._prepare_followup_model_input()
-            response = await self.model(**model_input)
+        # 整轮成功后再提交上下文，避免中途中断留下无结果的工具调用。
+        answer.finished_at = _generate_timestamp()
+        self.state.append_context(user)
+        self.state.append_context(answer)
+        assert answer.finished_reason is not None
+        yield ReplyEndEvent(reply_id, answer.finished_reason)
+        yield answer
 
-            tool_calls = self._append_model_response(
-                assistant_msg=assistant_msg,
-                response=response,
-            )
 
-
-    async def _prepare_model_input(
-        self,
-        user_msg: Msg,
-    ) -> dict[str, Any]:
+    async def _prepare_model_input(self, user: Msg, answer: Msg) -> dict[str, Any]:
         '''
         把系统提示词放到state的完整上下文中（索引0的位置），并且把用户最新输入，放到最后
         :param user_msg:
         :return:
         '''
         messages = [
-            SystemMsg(
-                name="system",
-                content=self._system_prompt,
-            ),
+            SystemMsg(name="system", content=self._system_prompt),
+            *self.state.context,
+            user,
         ]
-        messages.extend(self.state.context)
-        messages.append(user_msg)
-        tools = await self.toolkit.get_tool_schemas()
-
+        if answer.content:
+            messages.append(answer)
         return {
             "messages": messages,
-            "tools": tools,
+            "tools": await self.toolkit.get_tool_schemas()
         }
 
-    def _save_to_context(
-        self,
-        user_msg: Msg,
-        response: ChatResponse,
-    ) -> Msg:
 
-        # 1. 获取模型响应内容
-        content = response.content
-        # 2. 处理结束原因
-        if response.finished_reason == FinishedReason.LENGTH:
-            finished_reason = ReplyFinishedReason.LENGTH
+    async def _execute_tool_call(self, call: ToolCallBlock) -> tuple[ToolResultBlock, bool]:
+        """每次只执行一个已经拼接完整的调用。错误也有对应的结果。"""
+        try:
+            arguments = json.loads(call.input)
+            if not isinstance(arguments, dict):
+                raise ValueError("工具参数必须是 JSON 对象")
+            output = await self.toolkit.call_tool(name=call.name, arguments=arguments)
+            text = output if isinstance(output, str) else json.dumps(
+                output, ensure_ascii=False, default=str,
+            )
+            success = True
+        except Exception as error:
+            text = f"工具执行失败（{type(error).__name__}）"
+            success = False
+        return ToolResultBlock(id=call.id, name=call.name, output=text), success
 
-            content = [
-                block
-                for block in content
-                if not isinstance(block, ToolCallBlock)
-            ]
 
-        elif response.finished_reason == FinishedReason.INTERRUPTED:
-            finished_reason = ReplyFinishedReason.INTERRUPTED
-
-        else:
-            finished_reason = ReplyFinishedReason.COMPLETED
-
-        # 3. 判断是否存在有效回复
-        has_text = any(
-            isinstance(block, TextBlock)
-            and block.text.strip()
-                for block in content
-        )
-
-        has_tool_call = any(
-            isinstance(block, ToolCallBlock)
-                for block in content
-        )
-
-        if not has_text and not has_tool_call:
-            raise ValueError("模型没有返回有效的回复内容")
-
-        # todo: 为什么成对保存消息?这样当模型失败的时候，不会导致出现多个user消息的情况
-        # 但是在使用codex的过程中，如果用户消息的某次响应失败后，用户发继续时可以知道之前的消息的
-        # 所以这块的实现待调整
-        assistant_msg = AssistantMsg(
-            name=self.name,
-            content=content,
-            finished_reason=finished_reason,
-        )
-        self.state.append_context(user_msg)
-        self.state.append_context(assistant_msg)
-        # 5. 统计 Token
+    def _append_model_response(
+        self, answer: Msg, response: ChatResponse, *, at_limit: bool,
+    ) -> list[ToolCallBlock]:
+        """只从最新完整响应中提取调用。先判断是否允许执行，再写入历史。"""
         usage = response.usage
-        msg_usage = (
-            MessageUsage(
+        if usage is not None:
+            answer.append_usage(MessageUsage(
                 input_tokens=usage.input_tokens,
                 output_tokens=usage.output_tokens,
                 cache_input_tokens=usage.cache_input_tokens or 0,
-                cache_creation_input_tokens=(
-                        usage.cache_creation_input_tokens or 0
-                ),
-            )
-            if usage is not None
-            else None
-        )
-        if msg_usage is not None:
-            reply = self.state.get_reply_message(self.name)
-            assert reply is not None
-            reply.append_usage(msg_usage)
+                cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+            ))
 
-        return assistant_msg
+        blocks = response.content
+        calls = [b for b in blocks if isinstance(b, ToolCallBlock)]
+        reason = response.finished_reason
+        if reason != FinishedReason.COMPLETED:
+            blocks = [b for b in blocks if not isinstance(b, ToolCallBlock)]
+            calls = []
 
-    async def _execute_tool_calls(
-        self,
-        assistant_msg: Msg,
-        tool_calls: list[ToolCallBlock]
-    ) -> None:
-        """执行当前助手消息中的工具调用，并将结果追加到消息。"""
+        if calls and at_limit:
+            answer.content.extend(b for b in blocks if not isinstance(b, ToolCallBlock))
+            answer.content.append(TextBlock(
+                text=f"已达到工具调用轮数上限（{self.max_iters}），本轮结束。",
+            ))
+            answer.finished_reason = ReplyFinishedReason.EXCEED_MAX_ITERS
+            return []
 
-        for tool_call in tool_calls:
-            try:
-                arguments = json.loads(tool_call.input)
+        if not calls and not any(isinstance(b, TextBlock) and b.text.strip() for b in blocks):
+            raise ValueError("模型没有返回有效的回复内容")
 
-                if not isinstance(arguments, dict):
-                    raise ValueError("工具参数必须是 JSON 对象")
-
-                output = await self.toolkit.call_tool(
-                    name=tool_call.name,
-                    arguments=arguments,
-                )
-
-                if isinstance(output, str):
-                    output_text = output
-                else:
-                    output_text = json.dumps(
-                        output,
-                        ensure_ascii=False,
-                        default=str,
-                    )
-
-            except Exception as error:
-                # 将执行错误作为工具结果交给模型，让模型有机会解释问题。
-                output_text = (
-                    f"工具执行失败：{type(error).__name__}: {error}"
-                )
-
-            assistant_msg.content.append(
-                ToolResultBlock(
-                    id=tool_call.id,
-                    name=tool_call.name,
-                    output=output_text,
-                ),
-            )
-
-    async def _prepare_followup_model_input(self) -> dict[str, Any]:
-        """使用已保存的工具调用和结果准备下一次模型请求。"""
-
-        messages = [
-            SystemMsg(
-                name="system",
-                content=self._system_prompt,
-            ),
-            *self.state.context,
-        ]
-
-        return {
-            "messages": messages,
-            "tools": await self.toolkit.get_tool_schemas(),
-        }
-
-    def _append_model_response(
-        self,
-        assistant_msg: Msg,
-        response: ChatResponse,
-    ) -> list[ToolCallBlock]:
-        """将后续模型响应合并到当前助手消息。"""
-
-        content = response.content
-
-        # 长度截断时，工具参数可能不完整，不执行这批调用
-        if response.finished_reason == FinishedReason.LENGTH:
-            content = [
-                block
-                for block in content
-                if not isinstance(block, ToolCallBlock)
-            ]
-
-        assistant_msg.content.extend(content)
-
-        if response.finished_reason == FinishedReason.LENGTH:
-            assistant_msg.finished_reason = ReplyFinishedReason.LENGTH
-        elif response.finished_reason == FinishedReason.INTERRUPTED:
-            assistant_msg.finished_reason = ReplyFinishedReason.INTERRUPTED
-        else:
-            assistant_msg.finished_reason = ReplyFinishedReason.COMPLETED
-
-        if response.usage is not None:
-            assistant_msg.append_usage(
-                MessageUsage(
-                    input_tokens=response.usage.input_tokens,
-                    output_tokens=response.usage.output_tokens,
-                    cache_input_tokens=(
-                            response.usage.cache_input_tokens or 0
-                    ),
-                    cache_creation_input_tokens=(
-                            response.usage.cache_creation_input_tokens or 0
-                    ),
-                ),
-            )
-
-        return [
-            block
-            for block in content
-            if isinstance(block, ToolCallBlock)
-        ]
+        answer.content.extend(blocks)
+        if not calls:
+            answer.finished_reason = {
+                FinishedReason.LENGTH: ReplyFinishedReason.LENGTH,
+                FinishedReason.INTERRUPTED: ReplyFinishedReason.INTERRUPTED,
+            }.get(reason, ReplyFinishedReason.COMPLETED)
+        return calls
