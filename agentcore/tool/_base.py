@@ -17,3 +17,13 @@ class ToolBase(ABC):
         **kwargs: Any,
     ) -> Any:
         """执行工具。"""
+
+    def get_tool_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description,
+                "parameters": self.input_schema,
+            },
+        }

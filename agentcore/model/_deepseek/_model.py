@@ -39,13 +39,16 @@ class DeepSeekChatModel(ChatModelBase):
         )
         self.formatter = formatter or DeepSeekChatFormatter()
 
-    async def _call_api(self, model_name: str, messages: list[Msg]) -> ChatResponse:
+    async def _call_api(self, model_name: str, messages: list[Msg],tools: list[dict] | None = None) -> ChatResponse:
         start_datetime = datetime.now()
-        formatted_messages = await self.formatter.format(messages)
+        kwargs = await self._build_request_kwargs(
+            model_name=model_name,
+            messages=messages,
+            tools=tools,
+            stream=False
+        )
         response = await self.client.chat.completions.create(
-            model=model_name,
-            messages=formatted_messages,
-            stream=False,
+            **kwargs
         )
         if not response.choices:
             raise ValueError("DeepSeek 没有返回回复")
@@ -56,23 +59,56 @@ class DeepSeekChatModel(ChatModelBase):
         self,
         model_name: str,
         messages: list[Msg],
+        tools: list[dict] | None = None
     ) -> AsyncIterator[ChatResponse]:
         """由具体模型实现流式调用。"""
         start_datetime = datetime.now()
-        formatted_messages = await self.formatter.format(messages)
+        kwargs = await self._build_request_kwargs(
+            model_name=model_name,
+            messages=messages,
+            tools=tools,
+            stream=True
+        )
         response = await self.client.chat.completions.create(
-            model=model_name,
-            messages=formatted_messages,
-            stream=True,
-            stream_options={
-                "include_usage": True,
-            },
+            **kwargs
         )
         async for chunk in self._parse_stream_response(
                 start_datetime,
                 response,
         ):
             yield chunk
+
+    async def _build_request_kwargs(
+        self,
+        model_name: str,
+        messages: list[Msg],
+        tools: list[dict] | None,
+        *,
+        stream: bool,
+    ) -> dict[str, Any]:
+        """构建 DeepSeek API 请求参数。"""
+
+        # 1. 格式化历史消息
+        formatted_messages = await self.formatter.format(messages)
+
+        # 2. 构建基础请求参数
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": formatted_messages,
+            "stream": stream,
+        }
+
+        # 3. 添加工具描述
+        if tools:
+            kwargs["tools"] = tools
+
+        # 4. 流式响应需要额外请求 Token 统计
+        if stream:
+            kwargs["stream_options"] = {
+                "include_usage": True,
+            }
+
+        return kwargs
 
     def _parse_completion_response(
         self,

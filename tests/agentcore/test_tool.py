@@ -105,14 +105,20 @@ class TestToolkit(unittest.IsolatedAsyncioTestCase):
             schemas,
             [
                 {
-                    "name": "add",
-                    "description": "计算两个整数的和。",
-                    "parameters": self.add_tool.input_schema,
+                    "type": "function",
+                    "function": {
+                        "name": "add",
+                        "description": "计算两个整数的和。",
+                        "parameters": self.add_tool.input_schema,
+                    },
                 },
                 {
-                    "name": "product",
-                    "description": "计算两个整数的乘积。",
-                    "parameters": product.input_schema,
+                    "type": "function",
+                    "function": {
+                        "name": "product",
+                        "description": "计算两个整数的乘积。",
+                        "parameters": product.input_schema,
+                    },
                 },
             ],
         )

@@ -25,11 +25,7 @@ class Toolkit:
 
     async def get_tool_schemas(self) -> list[dict]:
         return [
-            {
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.input_schema,
-            }
+            tool.get_tool_schema()
             for tool in self._tools.values()
         ]
 

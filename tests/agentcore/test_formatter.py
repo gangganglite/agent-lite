@@ -24,7 +24,11 @@ class TestDeepSeekChatFormatter(unittest.IsolatedAsyncioTestCase):
             [
                 {"role": "system", "content": "只回答城市名。"},
                 {"role": "user", "content": "法国的首都是哪里？"},
-                {"role": "assistant", "content": "巴黎"},
+                {
+                    "role": "assistant",
+                    "content": "巴黎",
+                    "reasoning_content": "",
+                },
             ],
         )
 
@@ -42,13 +46,10 @@ class TestDeepSeekChatFormatter(unittest.IsolatedAsyncioTestCase):
     async def test_empty_message_list(self) -> None:
         self.assertEqual(await self.formatter.format([]), [])
 
-    async def test_empty_content_keeps_message(self) -> None:
-        """空内容仍保留对应的消息和角色。"""
+    async def test_empty_content_is_skipped(self) -> None:
+        """没有内容的消息不应转换成空的 API 消息。"""
         msg = UserMsg(name="小林", content=[])
-        self.assertEqual(
-            await self.formatter.format([msg]),
-            [{"role": "user", "content": ""}],
-        )
+        self.assertEqual(await self.formatter.format([msg]), [])
 
     async def test_does_not_modify_messages(self) -> None:
         """格式化不能修改原始消息列表或其中的文本块。"""
