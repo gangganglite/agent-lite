@@ -25,7 +25,7 @@ from agentcore.message._base import MessageUsage
 from agentcore.middleware._base import ModelStream, MiddlewareBase
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse, FinishedReason
-from agentcore.state._state import AgentState
+from agentcore.state._state import AgentState, ReplyContext
 from agentcore.tool import Toolkit
 from agentcore.types._reply import ReplyFinishedReason
 
@@ -39,6 +39,7 @@ class Agent:
         toolkit: Toolkit | None = None,
         max_iters: int = 5,
         middlewares: list[MiddlewareBase] | None = None,
+        state: AgentState | None = None,
     ) -> None:
         if max_iters < 1:
             raise ValueError("max_iters 必须大于 0")
@@ -46,7 +47,7 @@ class Agent:
         self.name = name
         self._system_prompt = system_prompt
         self.model = model
-        self.state = AgentState()
+        self.state = state or AgentState()
         self.toolkit = toolkit if toolkit is not None else Toolkit()
         self.max_iters = max_iters
         self.middlewares = list(middlewares or [])
@@ -117,11 +118,17 @@ class Agent:
     async def _reply(
         self, inputs: str, *, stream: bool,
     ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        reply_id = _generate_id()
+        # 每次回复的时候，清空 回复的信息的上下文（因为state对象可能被多次使用？）
+        self.state.reply_context = ReplyContext()
         user = UserMsg(name="user", content=inputs)
+        reply_id = self.state.reply_id
         answer = AssistantMsg(name=self.name, id=reply_id, content=[])
         answer.finished_at = None
-        yield ReplyStartEvent(reply_id, self.name)
+        yield ReplyStartEvent(
+            session_id=self.state.session_id,
+            reply_id=self.state.reply_id,
+            name=self.name,
+        )
 
         try:
             # 一轮是一批工具。上限用完后仍允许一次模型请求生成最终文字。
@@ -129,6 +136,7 @@ class Agent:
                 kwargs = await self._prepare_model_input(user, answer)
                 number = rounds + 1
                 yield ModelCallStartEvent(reply_id, number, self.model.model)
+
                 final = None
                 try:
                     async with aclosing(
@@ -170,18 +178,30 @@ class Agent:
                     result, success = await self._execute_tool_call(call)
                     answer.content.append(result)
                     yield ToolResultEndEvent(reply_id, call.id, call.name, success)
+                self.state.cur_iter += 1
 
         except Exception:
-            yield ReplyEndEvent(reply_id, ReplyFinishedReason.ERROR)
+            yield ReplyStartEvent(
+                session_id=self.state.session_id,
+                reply_id=self.state.reply_id,
+                name=self.name,
+            )
             raise
 
         # 整轮成功后再提交上下文，避免中途中断留下无结果的工具调用。
         answer.finished_at = _generate_timestamp()
-        self.state.append_context(user)
-        self.state.append_context(answer)
-        assert answer.finished_reason is not None
-        yield ReplyEndEvent(reply_id, answer.finished_reason)
-        yield answer
+        self.state.context.append(user)
+        self.state.append_context(
+            name=self.name,
+            blocks=answer.content
+        )
+        reply = self.state.get_reply_message(self.name)
+        assert reply is not None
+
+        reply.created_at = answer.created_at
+        reply.finished_at = _generate_timestamp()
+        reply.finished_reason = answer.finished_reason
+        reply.usage = answer.usage
 
 
     async def _prepare_model_input(self, user: Msg, answer: Msg) -> dict[str, Any]:

@@ -12,11 +12,13 @@ class AgentEvent:
 @dataclass(frozen=True)
 class ReplyStartEvent(AgentEvent):
     name: str
+    session_id: str
 
 
 @dataclass(frozen=True)
 class ReplyEndEvent(AgentEvent):
     finished_reason: ReplyFinishedReason
+    session_id: str
 
 
 @dataclass(frozen=True)
