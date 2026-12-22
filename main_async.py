@@ -8,6 +8,7 @@ from openai import APIError
 from pydantic import SecretStr
 
 from agentcore.agent._agent import Agent
+from agentcore.app.storage import FileStorage
 from agentcore.credential import DeepSeekCredential
 from agentcore.event._event import (
     ModelCallEndEvent,
@@ -21,6 +22,7 @@ from agentcore.event._event import (
 from agentcore.message import Msg
 from agentcore.middleware._timing import TimingMiddleware
 from agentcore.model._deepseek._model import DeepSeekChatModel
+from agentcore.state import AgentState
 from agentcore.tool import FunctionTool, Toolkit
 
 
@@ -105,6 +107,12 @@ async def print_stream(agent: Agent, question: str) -> None:
 
 
 def main() -> None:
+    # 修改这些值即可选择本地用户、Agent、会话及存储位置。
+    user_id = "local-user"
+    agent_id = "assistant"
+    session_id = "demo"
+    storage_dir = ".sessions"
+
     dotenv.load_dotenv()
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if not api_key:
@@ -120,9 +128,32 @@ def main() -> None:
         model=os.getenv("DEEPSEEK_MODEL", "").strip() or "deepseek-flash",
     )
     with asyncio.Runner() as runner:
+        storage = FileStorage(storage_dir)
         toolkit = Toolkit()
         runner.run(toolkit.add_tool(FunctionTool(add)))
         runner.run(toolkit.add_tool(FunctionTool(multiply)))
+        if session_id:
+            session = runner.run(
+                storage.get_session(
+                    user_id=user_id,
+                    agent_id=agent_id,
+                    session_id=session_id,
+                )
+            )
+            if session is None:
+                session = runner.run(
+                    storage.upsert_session(
+                        user_id=user_id,
+                        agent_id=agent_id,
+                        state=AgentState(session_id=session_id),
+                    )
+                )
+                print(f"创建新会话：{session.session_id}")
+            else:
+                print(
+                    f"已恢复会话：{session.session_id}，历史消息 {len(session.state.context)} 条"
+                )
+
         agent = Agent(
             name="助手",
             system_prompt=(
@@ -132,6 +163,7 @@ def main() -> None:
             model=model,
             toolkit=toolkit,
             middlewares=[TimingMiddleware()],
+            state=session.state,
         )
 
         print(
@@ -148,6 +180,15 @@ def main() -> None:
 
                 try:
                     runner.run(print_stream(agent, question))
+                    runner.run(
+                        storage.update_session_state(
+                            user_id=user_id,
+                            agent_id=agent_id,
+                            session_id=agent.state.session_id,
+                            state=agent.state,
+                        )
+                    )
+                    print("[会话已保存]", flush=True)
                 except (EOFError, httpx2.TransportError):
                     print("连接中断，本轮未保存。请重新提问。")
                 except APIError as error:
@@ -159,7 +200,10 @@ def main() -> None:
         except (EOFError, KeyboardInterrupt):
             print()
         finally:
-            runner.run(model.client.close())
+            try:
+                runner.run(model.client.close())
+            finally:
+                runner.run(storage.aclose())
 
 
 if __name__ == "__main__":

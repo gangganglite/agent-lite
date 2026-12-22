@@ -3,6 +3,7 @@
 __pycache__/
 .ruff_cache/
 .idea/
+.sessions/
 
 # macOS
 .DS_Store

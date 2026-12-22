@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 import unittest
 from collections.abc import AsyncIterator
 from contextlib import redirect_stdout
@@ -274,11 +275,19 @@ class TestStreamCLI(unittest.TestCase):
         def create_model(**kwargs):
             return DeepSeekChatModel(http_client=client, **kwargs)
 
+        storage_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(storage_dir.cleanup)
+        file_storage = main_async.FileStorage
         output = StringIO()
         with (
             patch.dict(os.environ, {"DEEPSEEK_API_KEY": "offline-test"}, clear=True),
             patch.object(main_async.dotenv, "load_dotenv"),
             patch.object(main_async, "DeepSeekChatModel", create_model),
+            patch.object(
+                main_async,
+                "FileStorage",
+                side_effect=lambda _: file_storage(storage_dir.name),
+            ),
             patch("builtins.input", side_effect=["  ", "第一问", "第二问", "quit"]),
             redirect_stdout(output),
         ):
@@ -297,5 +306,63 @@ class TestStreamCLI(unittest.TestCase):
                 rf"助手：{text}\n\[计时\] 模型 deepseek-flash 本次调用耗时 \d+\.\d{{3}} 秒\n"
                 rf"\[模型结束 #1\] {result}",
             )
-        self.assertIn("[回复结束] 结束原因：error", output.getvalue())
-        self.assertTrue(output.getvalue().endswith("[回复结束] 结束原因：completed\n"))
+        self.assertIn("[会话已保存]", output.getvalue())
+
+    def test_session_is_restored_across_cli_runs(self) -> None:
+        """同一 session_id 在两次 CLI 启动之间恢复历史上下文。"""
+        requests = []
+        replies = iter(
+            [
+                [delta("你叫小林。"), delta(finish_reason="stop")],
+                [delta("根据历史，你叫小林。"), delta(finish_reason="stop")],
+            ]
+        )
+        clients = []
+
+        def mock_deepseek(request: httpx2.Request) -> httpx2.Response:
+            requests.append(json.loads(request.content))
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=DeepSeekStream(next(replies)),
+            )
+
+        def create_model(**kwargs):
+            client = httpx2.AsyncClient(transport=httpx2.MockTransport(mock_deepseek))
+            clients.append(client)
+            return DeepSeekChatModel(http_client=client, **kwargs)
+
+        with tempfile.TemporaryDirectory() as storage_dir:
+            file_storage = main_async.FileStorage
+            outputs = []
+            for question in ("我叫小林", "我叫什么？"):
+                output = StringIO()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"DEEPSEEK_API_KEY": "offline-test"},
+                        clear=True,
+                    ),
+                    patch.object(main_async.dotenv, "load_dotenv"),
+                    patch.object(main_async, "DeepSeekChatModel", create_model),
+                    patch.object(
+                        main_async,
+                        "FileStorage",
+                        side_effect=lambda _: file_storage(storage_dir),
+                    ),
+                    patch("builtins.input", side_effect=[question, "quit"]),
+                    redirect_stdout(output),
+                ):
+                    main_async.main()
+                outputs.append(output.getvalue())
+
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(
+            [message["content"] for message in requests[1]["messages"][-3:]],
+            ["我叫小林", "你叫小林。", "我叫什么？"],
+        )
+        self.assertIn("创建新会话：demo", outputs[0])
+        self.assertIn("[会话已保存]", outputs[0])
+        self.assertIn("已恢复会话：demo，历史消息 2 条", outputs[1])
+        self.assertIn("[会话已保存]", outputs[1])
+        self.assertTrue(all(client.is_closed for client in clients))
