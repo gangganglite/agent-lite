@@ -1,6 +1,7 @@
-from typing import Literal, Any
+from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from agentcore._utils._common import _generate_id, _generate_timestamp
 
@@ -21,9 +22,21 @@ class TextBlock(BaseModel):
     finished_at: str | None = None
     """The finished time of the block"""
 
+
+class ToolCallState(StrEnum):
+    """Lifecycle state of a tool call."""
+
+    PENDING = "pending"
+    ASKING = "asking"
+    ALLOWED = "allowed"
+    SUBMITTED = "submitted"
+    FINISHED = "finished"
+
+
 class ToolCallBlock(BaseModel):
     """The tool call block."""
 
+    model_config = ConfigDict(use_enum_values=True)
 
     type: Literal["tool_call"] = "tool_call"
     """The type of the tool call block, which is always 'tool_call'."""
@@ -32,11 +45,25 @@ class ToolCallBlock(BaseModel):
     name: str
     """The name of the tool to be called."""
     input: str
+    """Raw JSON arguments for the tool call."""
+    state: ToolCallState = ToolCallState.PENDING
+    """Current permission and execution state."""
+
+
+class ToolResultState(StrEnum):
+    """Lifecycle state of a tool result."""
+
+    SUCCESS = "success"
+    ERROR = "error"
+    INTERRUPTED = "interrupted"
+    DENIED = "denied"
+    RUNNING = "running"
 
 
 class ToolResultBlock(BaseModel):
     """The tool result block."""
 
+    model_config = ConfigDict(use_enum_values=True)
 
     type: Literal["tool_result"] = "tool_result"
     """The type of the tool result block, which is always 'tool_result'."""
@@ -47,6 +74,9 @@ class ToolResultBlock(BaseModel):
     output: str
     """The output of the tool, which can be a raw string of a list of
     text and multimodal blocks."""
+    state: ToolResultState = ToolResultState.SUCCESS
+    """Execution state of the tool result."""
+
 
 class ThinkingBlock(BaseModel):
     """The thinking block.
@@ -64,7 +94,6 @@ class ThinkingBlock(BaseModel):
         redacted blocks.
     """
 
-
     type: Literal["thinking"] = "thinking"
     """The type of the thinking block, which is always 'thinking'."""
     thinking: str
@@ -76,15 +105,7 @@ class ThinkingBlock(BaseModel):
     finished_at: str | None = None
     """The finished time of the block"""
 
-ContentBlock = (
-    TextBlock
-    | ThinkingBlock
-    | ToolCallBlock
-    | ToolResultBlock
-)
 
-ResponseBlock = (
-    TextBlock
-    | ThinkingBlock
-    | ToolCallBlock
-)
+ContentBlock = TextBlock | ThinkingBlock | ToolCallBlock | ToolResultBlock
+
+ResponseBlock = TextBlock | ThinkingBlock | ToolCallBlock

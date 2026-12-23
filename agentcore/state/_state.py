@@ -6,8 +6,10 @@ from agentcore.message import (
     Msg,
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
 )
+from agentcore.permission import PermissionContext
 
 
 class ReplyContext(BaseModel):
@@ -16,11 +18,17 @@ class ReplyContext(BaseModel):
     reply_id: str = Field(default_factory=_generate_id)
     """当前回复的 ID，同时也是最终助手消息的 ID。"""
 
+    seen_tool_ids: set[str] = Field(default_factory=set)
+    """本轮已经接收过的工具调用 ID，防止压缩后重复提交。"""
+
     cur_iter: int = 0
     """当前回复已经完成的推理与执行轮数。"""
 
 
 class AgentState(BaseModel):
+    permission_context: PermissionContext = Field(default_factory=PermissionContext)
+    """当前会话的工具权限配置。"""
+
     session_id: str = Field(default_factory=_generate_id)
     """当前会话的唯一标识。"""
 
@@ -78,13 +86,48 @@ class AgentState(BaseModel):
         self.summary = ""
         self.reply_context = ReplyContext()
 
-    def get_unfinished_tool_calls(self, name: str) -> list[ToolCallBlock]:
+    def remember_tool_call(self, tool_call_id: str) -> None:
+        """记录本轮已经接收过的工具调用 ID。"""
+        if not tool_call_id:
+            raise ValueError("tool_call_id 不能为空")
+        self.reply_context.seen_tool_ids.add(tool_call_id)
+
+    def has_seen_tool_call(self, tool_call_id: str) -> bool:
+        """判断本轮是否已经接收过指定工具调用 ID。"""
+        return tool_call_id in self.reply_context.seen_tool_ids
+
+    def get_unfinished_tool_calls(
+        self,
+        name: str | None = None,
+    ) -> list[ToolCallBlock]:
         """返回本次回复中尚未收到执行结果的工具调用。"""
         msg = self.get_reply_message(name)
         if msg is None:
             return []
         completed = {b.id for b in msg.content if isinstance(b, ToolResultBlock)}
         return [call for call in msg.get_tool_calls() if call.id not in completed]
+
+    def has_awaiting_tool_calls(self, name: str | None = None) -> bool:
+        """判断是否有等待人工确认或外部执行结果的工具调用。"""
+        return bool(self.get_awaiting_tool_calls(name))
+
+    def get_awaiting_tool_calls(
+        self,
+        name: str | None = None,
+    ) -> list[ToolCallBlock]:
+        """返回仍等待外部处理的工具调用。"""
+        message = self.get_reply_message(name)
+        if message is None:
+            return []
+        result_ids = {
+            block.id for block in message.content if isinstance(block, ToolResultBlock)
+        }
+        return [
+            call
+            for call in self.get_unfinished_tool_calls(name)
+            if call.state == ToolCallState.ASKING
+            or (call.state == ToolCallState.SUBMITTED and call.id not in result_ids)
+        ]
 
     def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.

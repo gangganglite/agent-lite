@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from collections.abc import Awaitable, Callable
 
 import dotenv
 import httpx2
@@ -10,16 +11,21 @@ from pydantic import SecretStr
 from agentcore.agent import Agent, ContextConfig
 from agentcore.app.storage import FileStorage
 from agentcore.credential import DeepSeekCredential
-from agentcore.event._event import (
+from agentcore.event import (
+    ConfirmResult,
     ModelCallEndEvent,
     ModelCallStartEvent,
     ModelDeltaEvent,
     ReplyEndEvent,
+    ReplyInput,
     ReplyStartEvent,
+    RequireUserConfirmEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
+    UserConfirmResultEvent,
+    UserInterruptEvent,
 )
-from agentcore.message import Msg
+from agentcore.message import Msg, ToolResultState
 from agentcore.middleware._timing import TimingMiddleware
 from agentcore.model._deepseek._model import DeepSeekChatModel
 from agentcore.state import AgentState
@@ -36,7 +42,42 @@ def multiply(a: int, b: int) -> int:
     return a * b
 
 
-async def print_stream(agent: Agent, question: str) -> None:
+def read_input(agent: Agent) -> ReplyInput | None:
+    pending = agent.state.get_awaiting_tool_calls(agent.name)
+    if not pending:
+        current = agent.state.get_reply_message(agent.name)
+        if current and current.finished_reason is None:
+            print("上次在工具执行期间异常退出，请先人工核对结果，程序不会重放调用。")
+            return None
+        question = input("我：").strip()
+        return None if question.lower() in {"exit", "quit"} else question
+
+    call = pending[0]
+    print(f"待确认工具 {call.name!r}，参数 {call.input!r}")
+    while True:
+        choice = (
+            input("y 同意 / n 拒绝 / cancel 中断整轮 / exit 保存后退出：")
+            .strip()
+            .lower()
+        )
+        if choice in {"exit", "quit"}:
+            return None
+        if choice == "cancel":
+            return UserInterruptEvent(reply_id=agent.state.reply_id)
+        if choice in {"y", "n"}:
+            return UserConfirmResultEvent(
+                reply_id=agent.state.reply_id,
+                confirm_results=[
+                    ConfirmResult(confirmed=choice == "y", tool_call=call.model_copy())
+                ],
+            )
+
+
+async def print_stream(
+    agent: Agent,
+    question: ReplyInput,
+    save: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """实时展示事件，正文只打印增量，最终消息只用于汇总用量。"""
     last_text = ""
 
@@ -71,7 +112,15 @@ async def print_stream(agent: Agent, question: str) -> None:
 
             finish_text()
 
-            if isinstance(item, ReplyStartEvent):
+            # 在控制权返回 Agent 执行工具之前落盘，保存失败则不得继续。
+            if save and isinstance(
+                item,
+                (RequireUserConfirmEvent, ToolResultStartEvent, ToolResultEndEvent),
+            ):
+                await save()
+            if isinstance(item, RequireUserConfirmEvent):
+                print("[等候确认] 可以退出，下次启动后继续。")
+            elif isinstance(item, ReplyStartEvent):
                 print(f"[回复开始] {item.name}", flush=True)
             elif isinstance(item, ModelCallStartEvent):
                 print(f"[模型开始 #{item.call_no}] {item.model_name}", flush=True)
@@ -88,9 +137,14 @@ async def print_stream(agent: Agent, question: str) -> None:
                     f"[工具开始] 调用工具 {item.tool_call_name}，正在执行……", flush=True
                 )
             elif isinstance(item, ToolResultEndEvent):
-                status = "成功" if item.success else "失败"
+                status = {
+                    ToolResultState.DENIED: "被拒绝",
+                    ToolResultState.INTERRUPTED: "已中断",
+                }.get(item.state, "成功" if item.success else "失败")
                 print(f"[工具结束] {item.tool_call_name} 执行{status}", flush=True)
             elif isinstance(item, ReplyEndEvent):
+                if save and item.finished_reason == "error":
+                    await save()
                 print(f"[回复结束] 结束原因：{item.finished_reason}")
             elif isinstance(item, Msg) and item.usage is not None:
                 usage = item.usage
@@ -111,7 +165,7 @@ def main() -> None:
     user_id = "local-user"
     agent_id = "assistant"
     session_id = "demo"
-    storage_dir = ".sessions"
+    storage_dir = ".sessions/v013"
     # 测试自动压缩时可将预算调小，例如 4096，并单独设置测试会话 ID。
     context_size = 65536
     context_config = ContextConfig(trigger_ratio=0.8, reserve_ratio=0.1)
@@ -134,7 +188,7 @@ def main() -> None:
     with asyncio.Runner() as runner:
         storage = FileStorage(storage_dir)
         toolkit = Toolkit()
-        runner.run(toolkit.add_tool(FunctionTool(add)))
+        runner.run(toolkit.add_tool(FunctionTool(add, is_read_only=True)))
         runner.run(toolkit.add_tool(FunctionTool(multiply)))
         if session_id:
             session = runner.run(
@@ -171,38 +225,42 @@ def main() -> None:
             context_config=context_config,
         )
 
+        async def save() -> None:
+            await storage.update_session_state(
+                user_id=user_id,
+                agent_id=agent_id,
+                session_id=agent.state.session_id,
+                state=agent.state,
+            )
+
         print(
             "已进入流式多轮对话，输入 exit 或 quit 退出。"
             "可测试“先计算 2+3，再把结果乘以 4”。"
         )
         try:
             while True:
-                question = input("我：").strip()
-                if question.lower() in {"exit", "quit"}:
+                question = read_input(agent)
+                if question is None:
                     break
                 if not question:
                     continue
 
                 try:
                     previous_summary = agent.state.summary
-                    runner.run(print_stream(agent, question))
+                    runner.run(print_stream(agent, question, save))
                     if agent.state.summary != previous_summary:
                         print(f"[上下文已压缩] 保留消息 {len(agent.state.context)} 条")
-                    runner.run(
-                        storage.update_session_state(
-                            user_id=user_id,
-                            agent_id=agent_id,
-                            session_id=agent.state.session_id,
-                            state=agent.state,
-                        )
-                    )
+                    runner.run(save())
                     print("[会话已保存]", flush=True)
                 except (EOFError, httpx2.TransportError):
-                    print("连接中断，本轮未保存。请重新提问。")
+                    print("连接中断，请核对工具执行状态后再决定是否重试。")
                 except APIError as error:
                     print(
                         f"模型请求失败（{type(error).__name__}），请检查配置或稍后重试。"
                     )
+                except OSError:
+                    print("会话保存失败，请核对工具执行情况。")
+                    break
                 except (ValueError, RuntimeError) as error:
                     print(f"回复解析失败：{error}")
         except (EOFError, KeyboardInterrupt):

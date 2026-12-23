@@ -154,6 +154,9 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
         async def execute(call):
             return ToolResultBlock(id=call.id, name=call.name, output="x" * 800), True
 
+        await agent.toolkit.add_tool(
+            FunctionTool(lambda: None, name="f", is_read_only=True)
+        )
         agent._execute_tool_call = execute
         await agent.reply("本轮")
         self.assertEqual(len(agent.model.calls), 3)
@@ -206,7 +209,7 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
 
         agent = make_agent(call(1), call(2), response("第一步完成"), response("完成"))
         agent.state.context = []
-        await agent.toolkit.add_tool(FunctionTool(fetch))
+        await agent.toolkit.add_tool(FunctionTool(fetch, is_read_only=True))
         reply = await agent.reply("查两次")
         compressed = agent.model.calls[2][0][-2]
         self.assertEqual([c.id for c in compressed.get_tool_calls()], ["1"])
@@ -231,7 +234,7 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
             calls[0], response("摘要一"), calls[1], response("摘要二"), response("最终")
         )
         agent.state.context = []
-        await agent.toolkit.add_tool(FunctionTool(fetch))
+        await agent.toolkit.add_tool(FunctionTool(fetch, is_read_only=True))
         reply = await agent.reply("查数据")
         self.assertEqual(len(agent.model.calls), 5)
         self.assertIn("摘要一", agent.model.calls[3][0][1].get_text_content())
@@ -349,7 +352,9 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
             await agent.reply("继续")
         self.assertEqual(agent.state.model_dump(), original)
 
-    async def test_failed_reasoning_after_tool_compression_restores_previous_reply(self):
+    async def test_failed_reasoning_after_tool_compression_restores_previous_reply(
+        self,
+    ):
         def fetch() -> str:
             return "x" * 2500
 
@@ -359,7 +364,7 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
         )
         agent = make_agent(response("上一轮回答"), tool, response("摘要"), EOFError())
         agent.state.context = []
-        await agent.toolkit.add_tool(FunctionTool(fetch))
+        await agent.toolkit.add_tool(FunctionTool(fetch, is_read_only=True))
         previous = await agent.reply("上一问")
         original = agent.state.model_dump()
         with self.assertRaises(EOFError):

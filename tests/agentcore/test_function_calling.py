@@ -25,6 +25,7 @@ from agentcore.message import (
     Msg,
     ThinkingBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
 )
 from agentcore.model._deepseek._model import DeepSeekChatModel
@@ -157,7 +158,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.requests: list[dict] = []
         self.toolkit = Toolkit()
-        await self.toolkit.add_tool(FunctionTool(add))
+        await self.toolkit.add_tool(FunctionTool(add, is_read_only=True))
 
     def model_for(self, handler, **kwargs) -> DeepSeekChatModel:
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
@@ -179,7 +180,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
             fetched.append(page)
             return "x" * (4 * [2200, 2100, 2100][page - 1])
 
-        await self.toolkit.add_tool(FunctionTool(fetch))
+        await self.toolkit.add_tool(FunctionTool(fetch, is_read_only=True))
         streams = iter(
             [tool_delta(f"p{i}", "fetch", json.dumps({"page": i})) for i in (1, 2, 3)]
             + [text_event("已完成")]
@@ -324,7 +325,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
                     "function": {
                         "name": "add",
                         "description": "计算两个整数的和。",
-                        "parameters": FunctionTool(add).input_schema,
+                        "parameters": FunctionTool(add, is_read_only=True).input_schema,
                     },
                 }
             ],
@@ -409,7 +410,14 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[1]["messages"][-1]["content"], "5")
         self.assertEqual(
             reply.get_tool_calls(),
-            [ToolCallBlock(id="call-2", name="add", input=arguments)],
+            [
+                ToolCallBlock(
+                    id="call-2",
+                    name="add",
+                    input=arguments,
+                    state=ToolCallState.FINISHED,
+                )
+            ],
         )
         self.assertEqual(reply.get_text_content(), "结果是 5。")
         self.assertEqual(reply.usage.input_tokens, 30)
@@ -420,7 +428,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_async_cli_displays_tool_call(self) -> None:
         """工具开始与结束按执行顺序显示，最终消息不重复输出正文。"""
-        await self.toolkit.add_tool(FunctionTool(multiply))
+        await self.toolkit.add_tool(FunctionTool(multiply, is_read_only=True))
         agent = self.streaming_agent(
             [tool_delta("call-add", "add", '{"a":2,"b":3}'), usage_event(10, 4, 2)],
             [
@@ -501,8 +509,8 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
     async def test_react_executes_two_function_calls(self) -> None:
         """先调用 add，再调用 multiply，最终把两次结果交给模型。"""
         toolkit = Toolkit()
-        await toolkit.add_tool(FunctionTool(add))
-        await toolkit.add_tool(FunctionTool(multiply))
+        await toolkit.add_tool(FunctionTool(add, is_read_only=True))
+        await toolkit.add_tool(FunctionTool(multiply, is_read_only=True))
 
         tool_calls = [
             ("call-add", "add", '{"a":2,"b":3}'),
@@ -609,7 +617,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
 
     async def test_react_stops_at_max_iters(self) -> None:
         toolkit = Toolkit()
-        await toolkit.add_tool(FunctionTool(add))
+        await toolkit.add_tool(FunctionTool(add, is_read_only=True))
 
         def handler(request: httpx2.Request) -> httpx2.Response:
             self.requests.append(json.loads(request.content))

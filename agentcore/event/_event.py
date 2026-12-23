@@ -1,5 +1,10 @@
 """一次回复中的事件。reply_id 与最终助手消息的 id 相同。"""
+
 from dataclasses import dataclass
+
+from pydantic import BaseModel, StrictBool
+
+from ..message import ToolCallBlock, ToolResultState
 from ..model import ChatResponse, FinishedReason
 from ..types import ReplyFinishedReason
 
@@ -52,3 +57,27 @@ class ToolResultEndEvent(AgentEvent):
     tool_call_id: str
     tool_call_name: str
     success: bool
+    state: ToolResultState = ToolResultState.SUCCESS
+
+
+@dataclass(frozen=True)
+class RequireUserConfirmEvent(AgentEvent):
+    tool_calls: list[ToolCallBlock]
+
+
+class ConfirmResult(BaseModel):
+    confirmed: StrictBool
+    tool_call: ToolCallBlock
+
+
+@dataclass(frozen=True)
+class UserConfirmResultEvent(AgentEvent):
+    confirm_results: list[ConfirmResult]
+
+
+@dataclass(frozen=True)
+class UserInterruptEvent(AgentEvent):
+    pass
+
+
+ReplyInput = str | UserConfirmResultEvent | UserInterruptEvent

@@ -8,26 +8,39 @@ from agentcore.agent._config import ContextConfig
 from agentcore.agent._context import safe_boundaries, split_at
 from agentcore.event._event import (
     AgentEvent,
+    ConfirmResult,
     ModelCallEndEvent,
     ModelCallStartEvent,
     ModelDeltaEvent,
     ReplyEndEvent,
+    ReplyInput,
     ReplyStartEvent,
+    RequireUserConfirmEvent,
     ToolResultEndEvent,
     ToolResultStartEvent,
+    UserConfirmResultEvent,
+    UserInterruptEvent,
 )
 from agentcore.message import (
+    AssistantMsg,
     Msg,
     SystemMsg,
     TextBlock,
     ToolCallBlock,
+    ToolCallState,
     ToolResultBlock,
+    ToolResultState,
     UserMsg,
 )
 from agentcore.message._base import MessageUsage
 from agentcore.middleware._base import MiddlewareBase, ModelStream
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse, FinishedReason
+from agentcore.permission import (
+    PermissionBehavior,
+    PermissionDecision,
+    PermissionEngine,
+)
 from agentcore.state import AgentState, ReplyContext
 from agentcore.tool import Toolkit
 from agentcore.types._reply import ReplyFinishedReason
@@ -52,13 +65,14 @@ class Agent:
         self._system_prompt = system_prompt
         self.model = model
         self.state = state or AgentState()
+        self._engine = PermissionEngine(self.state.permission_context)
         self.context_config = context_config or ContextConfig()
         self._replying = False
         self.toolkit = toolkit if toolkit is not None else Toolkit()
         self.max_iters = max_iters
         self.middlewares = list(middlewares or [])
 
-    async def reply(self, inputs: str) -> Msg:
+    async def reply(self, inputs: ReplyInput) -> Msg:
         """沿用原来的非流式入口。"""
         async with aclosing(self._reply(inputs, stream=False)) as source:
             async for item in source:
@@ -68,7 +82,7 @@ class Agent:
 
     async def reply_stream(
         self,
-        inputs: str,
+        inputs: ReplyInput,
         yield_final_msg: bool = False,
     ) -> AsyncGenerator[AgentEvent | Msg]:
         """流式返回 Agent 执行过程中产生的事件。
@@ -118,37 +132,195 @@ class Agent:
 
         return dispatch(0, kwargs)
 
+    async def _check_incoming_event(self, inputs: ReplyInput) -> bool:
+        """校验完成前不修改任何会话状态。"""
+        pending = self.state.get_awaiting_tool_calls(self.name)
+        if isinstance(inputs, str):
+            if pending:
+                raise ValueError("请先确认或中断当前回复")
+            current = self.state.get_reply_message(self.name)
+            if current is not None and current.finished_reason is None:
+                raise ValueError("发现未正常结束的执行记录，请先核对工具结果")
+            return False
+        if not isinstance(inputs, (UserConfirmResultEvent, UserInterruptEvent)):
+            raise TypeError("请输入字符串或用户确认、中断事件")
+        if not pending or inputs.reply_id != self.state.reply_id:
+            raise ValueError("回复 ID 不匹配或确认已失效")
+        if isinstance(inputs, UserInterruptEvent):
+            return True
+        if len(inputs.confirm_results) != 1 or len(pending) != 1:
+            raise ValueError("串行模式下每次只处理一个确认")
+        if self.state.get_unfinished_tool_calls(self.name)[0].id != pending[0].id:
+            raise ValueError("工具执行顺序与串行暂停记录不匹配")
+        result = inputs.confirm_results[0]
+        if not isinstance(result, ConfirmResult) or type(result.confirmed) is not bool:
+            raise ValueError("确认结果无效")
+        sent, stored = result.tool_call, pending[0]
+        if (sent.id, sent.name, sent.input) != (stored.id, stored.name, stored.input):
+            raise ValueError("工具 ID、名称或参数与待确认记录不一致")
+        return True
+
+    def _handle_incoming_event(self, event: UserConfirmResultEvent) -> bool:
+        """仅应用本次选择，实际执行仍使用 AgentState 中的原始参数。"""
+        call = self.state.get_awaiting_tool_calls(self.name)[0]
+        approved = event.confirm_results[0].confirmed
+        if approved:
+            call.state = ToolCallState.ALLOWED
+        return approved
+
+    async def _check_permission(self, call: ToolCallBlock) -> PermissionDecision:
+        tool = await self.toolkit.get_tool(call.name)
+        if tool is None:
+            raise ValueError("工具未注册")
+        arguments = json.loads(call.input)
+        if not isinstance(arguments, dict):
+            raise TypeError("请输入 JSON 对象")
+        decision = await self._engine.check_permission(tool, arguments)
+        if (
+            call.state == ToolCallState.ALLOWED
+            and decision.behavior == PermissionBehavior.ASK
+        ):
+            return PermissionDecision(PermissionBehavior.ALLOW, "本次已确认")
+        return decision
+
+    def _record_result(
+        self,
+        call: ToolCallBlock,
+        result: ToolResultBlock,
+    ) -> ToolResultEndEvent:
+        call.state = ToolCallState.FINISHED
+        self.state.append_context(self.name, [result])
+        return ToolResultEndEvent(
+            self.state.reply_id,
+            call.id,
+            call.name,
+            result.state == ToolResultState.SUCCESS,
+            result.state,
+        )
+
+    def _close_unfinished_tool_calls(self) -> list[ToolResultEndEvent]:
+        events = []
+        for call in self.state.get_unfinished_tool_calls(self.name):
+            events.append(
+                self._record_result(
+                    call,
+                    ToolResultBlock(
+                        id=call.id,
+                        name=call.name,
+                        output="本轮已中断，未确认的执行结果需人工核对",
+                        state=ToolResultState.INTERRUPTED,
+                    ),
+                )
+            )
+        return events
+
     async def _reply(
         self,
-        inputs: str,
+        inputs: ReplyInput,
         *,
         stream: bool,
     ) -> AsyncGenerator[AgentEvent | Msg]:
         if self._replying:
             raise RuntimeError("同一个 Agent 不能同时处理多个回复")
-
-        # 新一轮只追加新消息。压缩时替换列表和边界消息，保留原引用即可回滚。
+        resumed = await self._check_incoming_event(inputs)
         previous = self.state.model_copy()
-        self.state.context = [*previous.context, UserMsg(name="user", content=inputs)]
-        self.state.reply_context = ReplyContext()
+        if not resumed:
+            assert isinstance(inputs, str)
+            self.state.context = [
+                *previous.context,
+                UserMsg(name="user", content=inputs),
+            ]
+            self.state.reply_context = ReplyContext()
         reply_id = self.state.reply_id
         self._replying = True
-        committed = False
+        # 恢复后或有副作用的调用开始后，不能回滚成一个可再次批准的 ASKING。
+        preserve = resumed
+        settled = False
+        declined = False
 
-        def restore() -> None:
-            self.state.context = previous.context
-            self.state.summary = previous.summary
-            self.state.reply_context = previous.reply_context
+        def abort(reason: ReplyFinishedReason) -> None:
+            if preserve:
+                self._close_unfinished_tool_calls()
+                msg = self._current_reply()
+                msg.finished_at = _generate_timestamp()
+                msg.finished_reason = reason
+            else:
+                self.state.context = previous.context
+                self.state.summary = previous.summary
+                self.state.reply_context = previous.reply_context
 
         try:
-            yield ReplyStartEvent(
-                session_id=self.state.session_id,
-                reply_id=reply_id,
-                name=self.name,
-            )
+            if isinstance(inputs, UserInterruptEvent):
+                events = self._close_unfinished_tool_calls()
+                answer = self._current_reply()
+                answer.finished_reason = ReplyFinishedReason.INTERRUPTED
+                answer.content.append(TextBlock(text="用户已中断本轮任务。"))
+                for event in events:
+                    yield event
+            elif isinstance(inputs, UserConfirmResultEvent):
+                declined = not self._handle_incoming_event(inputs)
+            else:
+                yield ReplyStartEvent(reply_id, self.name, self.state.session_id)
 
-            # 一轮是一批工具。上限用完后仍允许一次模型请求生成最终文字。
-            for rounds in range(self.max_iters + 1):
+            while not isinstance(inputs, UserInterruptEvent):
+                # 恢复时先处理仍缺结果的调用。此处绝不先请求模型。
+                calls = self.state.get_unfinished_tool_calls(self.name)
+                if calls:
+                    for call in calls:
+                        if declined:
+                            decision = PermissionDecision(
+                                PermissionBehavior.DENY, "用户拒绝本次调用"
+                            )
+                            declined = False
+                        else:
+                            try:
+                                decision = await self._check_permission(call)
+                            except (TypeError, ValueError):
+                                result = ToolResultBlock(
+                                    id=call.id,
+                                    name=call.name,
+                                    state=ToolResultState.ERROR,
+                                    output="工具执行失败（工具不存在或参数格式错误）",
+                                )
+                                yield self._record_result(call, result)
+                                continue
+                        if decision.behavior == PermissionBehavior.ASK:
+                            call.state = ToolCallState.ASKING
+                            # 消费端收到事件便可保存和关闭生成器。
+                            settled = True
+                            yield RequireUserConfirmEvent(reply_id, [call.model_copy()])
+                            waiting = AssistantMsg(
+                                name=self.name,
+                                id=reply_id,
+                                content="等待用户确认工具调用。",
+                            )
+                            waiting.finished_at = None
+                            yield waiting
+                            return
+                        if decision.behavior == PermissionBehavior.ALLOW:
+                            call.state = ToolCallState.ALLOWED
+                            tool = await self.toolkit.get_tool(call.name)
+                            if not tool or not tool.is_read_only:
+                                preserve = True
+                            yield ToolResultStartEvent(reply_id, call.id, call.name)
+                            result, success = await self._execute_tool_call(call)
+                            result.state = (
+                                ToolResultState.SUCCESS
+                                if success
+                                else ToolResultState.ERROR
+                            )
+                        else:
+                            result = ToolResultBlock(
+                                id=call.id,
+                                name=call.name,
+                                state=ToolResultState.DENIED,
+                                output=decision.message,
+                            )
+                        yield self._record_result(call, result)
+                    self.state.cur_iter += 1
+
+                # 整批调用都已闭合，现在才能压缩并推理。
+                rounds = self.state.cur_iter
                 await self.compress_context()
                 kwargs = await self._prepare_model_input()
                 number = rounds + 1
@@ -173,7 +345,7 @@ class Agent:
                     calls = self._append_model_response(
                         answer,
                         final,
-                        at_limit=rounds == self.max_iters,
+                        at_limit=rounds >= self.max_iters,
                     )
                 except Exception:
                     yield ModelCallEndEvent(reply_id, number, None)
@@ -199,36 +371,23 @@ class Agent:
                         yield ModelDeltaEvent(reply_id, number, notice)
                     break
 
-                for call in calls:
-                    yield ToolResultStartEvent(reply_id, call.id, call.name)
-                    result, success = await self._execute_tool_call(call)
-                    self.state.append_context(self.name, [result])
-                    yield ToolResultEndEvent(reply_id, call.id, call.name, success)
-                self.state.cur_iter += 1
-
             if answer.finished_reason is None:
                 raise RuntimeError("回复缺少结束原因")
             answer.finished_at = _generate_timestamp()
-            committed = True
-
+            settled = True
         except Exception:
-            restore()
+            abort(ReplyFinishedReason.ERROR)
+            settled = True
             yield ReplyEndEvent(
-                session_id=self.state.session_id,
-                reply_id=reply_id,
-                finished_reason=ReplyFinishedReason.ERROR,
+                reply_id, ReplyFinishedReason.ERROR, self.state.session_id
             )
             raise
         finally:
             self._replying = False
-            if not committed:
-                restore()
+            if not settled:
+                abort(ReplyFinishedReason.INTERRUPTED)
 
-        yield ReplyEndEvent(
-            session_id=self.state.session_id,
-            reply_id=reply_id,
-            finished_reason=answer.finished_reason,
-        )
+        yield ReplyEndEvent(reply_id, answer.finished_reason, self.state.session_id)
         yield answer
 
     def _current_reply(self) -> Msg:
@@ -286,7 +445,8 @@ class Agent:
         context_config: ContextConfig | None = None,
     ) -> None:
         """按阈值检查上下文，可临时覆盖本次压缩配置。"""
-        await self._compress_context_impl(context_config)
+        if not self.state.has_awaiting_tool_calls(self.name):
+            await self._compress_context_impl(context_config)
 
     async def _compress_context_impl(
         self,
@@ -458,6 +618,14 @@ class Agent:
         ):
             raise ValueError("模型没有返回有效的回复内容")
 
+        seen = self.state.reply_context.seen_tool_ids
+        ids = {call.id for call in calls}
+        if "" in ids or len(ids) != len(calls) or seen.intersection(ids):
+            raise ValueError("本轮模型返回了空或重复的工具调用 ID")
+        seen.update(ids)
+        # 模型输出不携带授权，所有新调用必须重新判断权限。
+        for call in calls:
+            call.state = ToolCallState.PENDING
         answer.content.extend(blocks)
         if not calls:
             answer.finished_reason = {
