@@ -17,6 +17,7 @@ from agentcore.event._event import (
     ReplyStartEvent,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
+    ToolResultDeltaEvent,
     ToolResultStartEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
@@ -42,7 +43,7 @@ from agentcore.permission import (
     PermissionEngine,
 )
 from agentcore.state import AgentState, ReplyContext
-from agentcore.tool import Toolkit
+from agentcore.tool import Toolkit, ToolChunk, ToolResponse
 from agentcore.types._reply import ReplyFinishedReason
 
 
@@ -303,11 +304,25 @@ class Agent:
                             if not tool or not tool.is_read_only:
                                 preserve = True
                             yield ToolResultStartEvent(reply_id, call.id, call.name)
-                            result, success = await self._execute_tool_call(call)
-                            result.state = (
-                                ToolResultState.SUCCESS
-                                if success
-                                else ToolResultState.ERROR
+                            response = None
+                            async for item in self._execute_tool_call(call):
+                                if isinstance(item, ToolChunk):
+                                    if not item.is_last:
+                                        yield ToolResultDeltaEvent(
+                                            reply_id,
+                                            call.id,
+                                            call.name,
+                                            item,
+                                        )
+                                elif isinstance(item, ToolResponse):
+                                    response = item
+                            if response is None:
+                                raise RuntimeError("工具没有返回完整结果")
+                            result = ToolResultBlock(
+                                id=call.id,
+                                name=call.name,
+                                output=response.get_text_content(),
+                                state=response.state,
                             )
                         else:
                             result = ToolResultBlock(
@@ -550,29 +565,23 @@ class Agent:
             )
         return split_at(older, boundaries[left])
 
-    async def _execute_tool_call(
-        self, call: ToolCallBlock
-    ) -> tuple[ToolResultBlock, bool]:
-        """每次只执行一个已经拼接完整的调用。错误也有对应的结果。"""
+    async def _execute_tool_call(self, call: ToolCallBlock):
+        """转发工具增量结果，最终由 Agent 统一记录完整结果。"""
         try:
-            arguments = json.loads(call.input)
-            if not isinstance(arguments, dict):
-                raise ValueError("工具参数必须是 JSON 对象")  # noqa: TRY004 - 沿用工具参数校验的错误类型
-            output = await self.toolkit.call_tool(name=call.name, arguments=arguments)
-            text = (
-                output
-                if isinstance(output, str)
-                else json.dumps(
-                    output,
-                    ensure_ascii=False,
-                    default=str,
-                )
+            async for item in self.toolkit.call_tool_stream(
+                call,
+                state=self.state,
+            ):
+                yield item
+        except Exception as error:  # noqa: BLE001 - 业务工具错误统一转为结果
+            yield ToolResponse(
+                content=[
+                    TextBlock(
+                        text=f"工具执行失败（{type(error).__name__}）",
+                    )
+                ],
+                state=ToolResultState.ERROR,
             )
-            success = True
-        except Exception as error:  # noqa: BLE001 - 业务工具抛出的异常均需返回对应结果
-            text = f"工具执行失败（{type(error).__name__}）"
-            success = False
-        return ToolResultBlock(id=call.id, name=call.name, output=text), success
 
     @staticmethod
     def _append_usage(answer: Msg, response: ChatResponse) -> None:

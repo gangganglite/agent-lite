@@ -17,7 +17,7 @@ from agentcore.message import (
 from agentcore.model import ChatResponse, FinishedReason
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_usage import ChatUsage
-from agentcore.tool import FunctionTool
+from agentcore.tool import FunctionTool, ToolChunk, ToolResponse
 
 
 def response(text, reason=FinishedReason.COMPLETED):
@@ -152,7 +152,14 @@ class TestCompressContext(unittest.IsolatedAsyncioTestCase):
         agent.state.context = [UserMsg("user", "q" * 2000), AssistantMsg("助手", "a")]
 
         async def execute(call):
-            return ToolResultBlock(id=call.id, name=call.name, output="x" * 800), True
+            yield ToolChunk(
+                content=[TextBlock(text="x" * 800)],
+                is_last=False,
+            )
+            yield ToolResponse(
+                id=call.id,
+                content=[TextBlock(text="x" * 800)],
+            )
 
         await agent.toolkit.add_tool(
             FunctionTool(lambda: None, name="f", is_read_only=True)

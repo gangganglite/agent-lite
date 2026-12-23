@@ -6,6 +6,7 @@ from pydantic import BaseModel, StrictBool
 
 from ..message import ToolCallBlock, ToolResultState
 from ..model import ChatResponse, FinishedReason
+from ..tool import ToolChunk
 from ..types import ReplyFinishedReason
 
 
@@ -50,6 +51,13 @@ class ModelCallEndEvent(AgentEvent):
 class ToolResultStartEvent(AgentEvent):
     tool_call_id: str
     tool_call_name: str
+
+
+@dataclass(frozen=True)
+class ToolResultDeltaEvent(AgentEvent):
+    tool_call_id: str
+    tool_call_name: str
+    chunk: ToolChunk
 
 
 @dataclass(frozen=True)

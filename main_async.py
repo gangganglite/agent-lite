@@ -21,6 +21,7 @@ from agentcore.event import (
     ReplyStartEvent,
     RequireUserConfirmEvent,
     ToolResultEndEvent,
+    ToolResultDeltaEvent,
     ToolResultStartEvent,
     UserConfirmResultEvent,
     UserInterruptEvent,
@@ -136,6 +137,13 @@ async def print_stream(
                 print(
                     f"[工具开始] 调用工具 {item.tool_call_name}，正在执行……", flush=True
                 )
+            elif isinstance(item, ToolResultDeltaEvent):
+                text = "".join(block.text for block in item.chunk.content)
+                if text:
+                    print(
+                        f"[工具增量] {item.tool_call_name}：{text}",
+                        flush=True,
+                    )
             elif isinstance(item, ToolResultEndEvent):
                 status = {
                     ToolResultState.DENIED: "被拒绝",
