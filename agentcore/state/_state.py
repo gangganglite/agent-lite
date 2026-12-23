@@ -1,10 +1,14 @@
-from typing import Self
-
 from pydantic import BaseModel, Field
 
 from agentcore._utils._common import _generate_id
-from agentcore.message import Msg, TextBlock, ContentBlock
-from agentcore.message._base import MessageUsage
+from agentcore.message import (
+    ContentBlock,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+)
+
 
 class ReplyContext(BaseModel):
     """当前一次 Agent 回复的运行状态（agent执行完一轮任务是一个reply_id ,非一次llm回复）"""
@@ -24,7 +28,7 @@ class AgentState(BaseModel):
     """已经压缩的历史上下文摘要。"""
 
     context: list[Msg] = Field(default_factory=list)
-    """尚未压缩的历史消息。"""
+    """尚未压缩的历史消息和当前轮次已产生的消息。"""
 
     reply_context: ReplyContext = Field(
         default_factory=ReplyContext,
@@ -68,18 +72,19 @@ class AgentState(BaseModel):
     def cur_iter(self, value: int) -> None:
         self.reply_context.cur_iter = value
 
-
-
     def clear_context(self) -> None:
         """清空上下文。"""
         self.context.clear()
         self.summary = ""
         self.reply_context = ReplyContext()
 
-    # @property
-    # def reply_id(self) -> str:
-    #     """The reply id of the current reply."""
-    #     return self.reply_context.reply_id
+    def get_unfinished_tool_calls(self, name: str) -> list[ToolCallBlock]:
+        """返回本次回复中尚未收到执行结果的工具调用。"""
+        msg = self.get_reply_message(name)
+        if msg is None:
+            return []
+        completed = {b.id for b in msg.content if isinstance(b, ToolResultBlock)}
+        return [call for call in msg.get_tool_calls() if call.id not in completed]
 
     def get_reply_message(self, name: str | None = None) -> Msg | None:
         """Find this agent's current reply, even after later messages.
@@ -102,4 +107,3 @@ class AgentState(BaseModel):
             ),
             None,
         )
-

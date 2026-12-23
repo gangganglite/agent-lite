@@ -1,31 +1,34 @@
 import json
+from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from typing import AsyncIterator, Any, AsyncGenerator
+from typing import Any
 
-from agentcore._utils._common import _generate_id, _generate_timestamp
+from agentcore._utils._common import _generate_timestamp
+from agentcore.agent._config import ContextConfig
+from agentcore.agent._context import safe_boundaries, split_at
 from agentcore.event._event import (
     AgentEvent,
-    ReplyStartEvent,
+    ModelCallEndEvent,
     ModelCallStartEvent,
     ModelDeltaEvent,
-    ModelCallEndEvent,
-    ToolResultStartEvent,
-    ToolResultEndEvent,
     ReplyEndEvent,
+    ReplyStartEvent,
+    ToolResultEndEvent,
+    ToolResultStartEvent,
 )
 from agentcore.message import (
-    SystemMsg,
-    UserMsg,
     Msg,
-    AssistantMsg,
+    SystemMsg,
+    TextBlock,
     ToolCallBlock,
-    TextBlock, ToolResultBlock,
+    ToolResultBlock,
+    UserMsg,
 )
 from agentcore.message._base import MessageUsage
-from agentcore.middleware._base import ModelStream, MiddlewareBase
+from agentcore.middleware._base import MiddlewareBase, ModelStream
 from agentcore.model._base import ChatModelBase
 from agentcore.model._model_response import ChatResponse, FinishedReason
-from agentcore.state._state import AgentState, ReplyContext
+from agentcore.state import AgentState, ReplyContext
 from agentcore.tool import Toolkit
 from agentcore.types._reply import ReplyFinishedReason
 
@@ -40,6 +43,7 @@ class Agent:
         max_iters: int = 5,
         middlewares: list[MiddlewareBase] | None = None,
         state: AgentState | None = None,
+        context_config: ContextConfig | None = None,
     ) -> None:
         if max_iters < 1:
             raise ValueError("max_iters 必须大于 0")
@@ -48,10 +52,11 @@ class Agent:
         self._system_prompt = system_prompt
         self.model = model
         self.state = state or AgentState()
+        self.context_config = context_config or ContextConfig()
+        self._replying = False
         self.toolkit = toolkit if toolkit is not None else Toolkit()
         self.max_iters = max_iters
         self.middlewares = list(middlewares or [])
-
 
     async def reply(self, inputs: str) -> Msg:
         """沿用原来的非流式入口。"""
@@ -65,7 +70,7 @@ class Agent:
         self,
         inputs: str,
         yield_final_msg: bool = False,
-    ) -> AsyncGenerator[AgentEvent | Msg, None]:
+    ) -> AsyncGenerator[AgentEvent | Msg]:
         """流式返回 Agent 执行过程中产生的事件。
 
         Args:
@@ -77,12 +82,8 @@ class Agent:
             Msg: 最终完整回复，仅在 yield_final_msg=True 时返回。
         """
 
-        async with aclosing(
-                self._reply(inputs, stream=True)
-        ) as source:
-
+        async with aclosing(self._reply(inputs, stream=True)) as source:
             async for item in source:
-
                 # 默认不返回最终的 Msg
                 if isinstance(item, Msg) and not yield_final_msg:
                     continue
@@ -94,6 +95,7 @@ class Agent:
         1. 两种模式统一成可迭代的流。非流式只产生一条完整响应。
         2. dispatch给最终的模型调用逐层添加中间件
         """
+
         async def invoke(**params: Any) -> ModelStream:
             if stream:
                 async for chunk in self.model.stream(**params):
@@ -109,38 +111,53 @@ class Agent:
                 return dispatch(index + 1, {**params, **changes})
 
             return self.middlewares[index].on_model_call(
-                agent=self, input_kwargs=params, next_handler=next_handler,
+                agent=self,
+                input_kwargs=params,
+                next_handler=next_handler,
             )
 
         return dispatch(0, kwargs)
 
-
     async def _reply(
-        self, inputs: str, *, stream: bool,
-    ) -> AsyncGenerator[AgentEvent | Msg, None]:
-        # 每次回复的时候，清空 回复的信息的上下文（因为state对象可能被多次使用？）
+        self,
+        inputs: str,
+        *,
+        stream: bool,
+    ) -> AsyncGenerator[AgentEvent | Msg]:
+        if self._replying:
+            raise RuntimeError("同一个 Agent 不能同时处理多个回复")
+
+        # 新一轮只追加新消息。压缩时替换列表和边界消息，保留原引用即可回滚。
+        previous = self.state.model_copy()
+        self.state.context = [*previous.context, UserMsg(name="user", content=inputs)]
         self.state.reply_context = ReplyContext()
-        user = UserMsg(name="user", content=inputs)
         reply_id = self.state.reply_id
-        answer = AssistantMsg(name=self.name, id=reply_id, content=[])
-        answer.finished_at = None
-        yield ReplyStartEvent(
-            session_id=self.state.session_id,
-            reply_id=self.state.reply_id,
-            name=self.name,
-        )
+        self._replying = True
+        committed = False
+
+        def restore() -> None:
+            self.state.context = previous.context
+            self.state.summary = previous.summary
+            self.state.reply_context = previous.reply_context
 
         try:
+            yield ReplyStartEvent(
+                session_id=self.state.session_id,
+                reply_id=reply_id,
+                name=self.name,
+            )
+
             # 一轮是一批工具。上限用完后仍允许一次模型请求生成最终文字。
             for rounds in range(self.max_iters + 1):
-                kwargs = await self._prepare_model_input(user, answer)
+                await self.compress_context()
+                kwargs = await self._prepare_model_input()
                 number = rounds + 1
                 yield ModelCallStartEvent(reply_id, number, self.model.model)
 
                 final = None
                 try:
                     async with aclosing(
-                            self._call_model(stream=stream, **kwargs)
+                        self._call_model(stream=stream, **kwargs)
                     ) as source:
                         async for chunk in source:
                             if final is not None:
@@ -151,24 +168,33 @@ class Agent:
                                 yield ModelDeltaEvent(reply_id, number, chunk)
                     if final is None:
                         raise RuntimeError("模型流缺少完整响应")
+                    # 压缩可能替换或清空当前助手消息，每次推理后重新获取。
+                    answer = self._current_reply()
+                    calls = self._append_model_response(
+                        answer,
+                        final,
+                        at_limit=rounds == self.max_iters,
+                    )
                 except Exception:
                     yield ModelCallEndEvent(reply_id, number, None)
                     raise
 
                 usage = final.usage
                 yield ModelCallEndEvent(
-                    reply_id, number, final.finished_reason,
+                    reply_id,
+                    number,
+                    final.finished_reason,
                     usage.input_tokens if usage else 0,
                     usage.output_tokens if usage else 0,
                 )
-                calls = self._append_model_response(
-                    answer, final, at_limit=rounds == self.max_iters,
-                )
                 if not calls:
-                    if stream and answer.finished_reason == ReplyFinishedReason.EXCEED_MAX_ITERS:
+                    if (
+                        stream
+                        and answer.finished_reason
+                        == ReplyFinishedReason.EXCEED_MAX_ITERS
+                    ):
                         notice = ChatResponse(
-                            content=[answer.content[-1]],
-                            is_last=False
+                            content=[answer.content[-1]], is_last=False
                         )
                         yield ModelDeltaEvent(reply_id, number, notice)
                     break
@@ -176,83 +202,240 @@ class Agent:
                 for call in calls:
                     yield ToolResultStartEvent(reply_id, call.id, call.name)
                     result, success = await self._execute_tool_call(call)
-                    answer.content.append(result)
+                    self.state.append_context(self.name, [result])
                     yield ToolResultEndEvent(reply_id, call.id, call.name, success)
                 self.state.cur_iter += 1
 
+            if answer.finished_reason is None:
+                raise RuntimeError("回复缺少结束原因")
+            answer.finished_at = _generate_timestamp()
+            committed = True
+
         except Exception:
-            yield ReplyStartEvent(
+            restore()
+            yield ReplyEndEvent(
                 session_id=self.state.session_id,
-                reply_id=self.state.reply_id,
-                name=self.name,
+                reply_id=reply_id,
+                finished_reason=ReplyFinishedReason.ERROR,
             )
             raise
+        finally:
+            self._replying = False
+            if not committed:
+                restore()
 
-        # 整轮成功后再提交上下文，避免中途中断留下无结果的工具调用。
-        answer.finished_at = _generate_timestamp()
-        self.state.context.append(user)
-        self.state.append_context(
-            name=self.name,
-            blocks=answer.content
+        yield ReplyEndEvent(
+            session_id=self.state.session_id,
+            reply_id=reply_id,
+            finished_reason=answer.finished_reason,
         )
+        yield answer
+
+    def _current_reply(self) -> Msg:
         reply = self.state.get_reply_message(self.name)
-        assert reply is not None
+        if reply is None:
+            self.state.append_context(self.name, [])
+            reply = self.state.get_reply_message(self.name)
+            assert reply is not None
+        return reply
 
-        reply.created_at = answer.created_at
-        reply.finished_at = _generate_timestamp()
-        reply.finished_reason = answer.finished_reason
-        reply.usage = answer.usage
+    def _context_prefix(self) -> list[Msg]:
+        messages = [SystemMsg(name="system", content=self._system_prompt)]
+        if self.state.summary:
+            messages.append(UserMsg(name="user", content=self.state.summary))
+        return messages
 
-
-    async def _prepare_model_input(self, user: Msg, answer: Msg) -> dict[str, Any]:
-        '''
-        把系统提示词放到state的完整上下文中（索引0的位置），并且把用户最新输入，放到最后
-        :param user_msg:
-        :return:
-        '''
-        messages = [
-            SystemMsg(name="system", content=self._system_prompt),
-            *self.state.context,
-            user,
-        ]
-        if answer.content:
-            messages.append(answer)
+    async def _prepare_model_input(self) -> dict[str, Any]:
+        """摘要只注入请求，不重复追加到会话历史。"""
         return {
-            "messages": messages,
-            "tools": await self.toolkit.get_tool_schemas()
+            "messages": [
+                *self._context_prefix(),
+                *(msg for msg in self.state.context if msg.content),
+            ],
+            "tools": await self.toolkit.get_tool_schemas(),
         }
 
+    async def _split_context_for_compression(
+        self,
+        to_reserved_tokens: float,
+        tools: list[dict],
+    ) -> tuple[list[Msg], list[Msg]]:
+        """按 Msg 和 Block 切分，返回待摘要的前缀与要保留的后缀。"""
+        history = self.state.context
+        if self._replying and history and history[-1].role == "user":
+            # 第一次推理前，保留本轮用户的原始问题。
+            boundaries = safe_boundaries(history[:-1])
+        else:
+            boundaries = safe_boundaries(history)
 
-    async def _execute_tool_call(self, call: ToolCallBlock) -> tuple[ToolResultBlock, bool]:
+        # 在安全边界中二分查找能放入预算的最长后缀。未完成的调用始终保留。
+        prefix = self._context_prefix()
+        left, right = 0, len(boundaries) - 1
+        while left < right:
+            mid = (left + right) // 2
+            _, recent = split_at(history, boundaries[mid])
+            tokens = await self.model.count_tokens([*prefix, *recent], tools)
+            if tokens > to_reserved_tokens:
+                left = mid + 1
+            else:
+                right = mid
+        return split_at(history, boundaries[left])
+
+    async def compress_context(
+        self,
+        context_config: ContextConfig | None = None,
+    ) -> None:
+        """按阈值检查上下文，可临时覆盖本次压缩配置。"""
+        await self._compress_context_impl(context_config)
+
+    async def _compress_context_impl(
+        self,
+        context_config: ContextConfig | None = None,
+    ) -> None:
+        cfg = context_config or self.context_config
+        size = self.model.context_size
+        kwargs = await self._prepare_model_input()
+        before = await self.model.count_tokens(**kwargs)
+        if before < size * cfg.trigger_ratio:
+            return
+
+        system = kwargs["messages"][0]
+        tools = kwargs["tools"]
+        older, recent = await self._split_context_for_compression(
+            size * cfg.reserve_ratio,
+            tools,
+        )
+        if await self.model.count_tokens([system, *recent], tools) >= size:
+            raise ValueError("系统提示、工具定义或必须保留的消息超过上下文容量")
+        if not older:
+            if before >= size:
+                raise ValueError("没有可压缩的历史，请缩短输入或已有摘要")
+            return
+
+        summary, responses = await self._summarize_context(older, cfg)
+        after = await self.model.count_tokens(
+            [system, UserMsg("user", summary), *recent],
+            tools,
+        )
+        if after >= size or after >= before:
+            raise RuntimeError("摘要未有效缩短输入，保留原会话")
+
+        # 校验通过后一次性替换。当前回复即使全部压入摘要，也要沿用 ID 和累计用量。
+        current = self.state.get_reply_message(self.name)
+        self.state.summary = summary
+        self.state.context = recent
+        if self._replying:
+            if current is not None and self.state.get_reply_message(self.name) is None:
+                self.state.context.append(current.model_copy(update={"content": []}))
+            reply = self._current_reply()
+            for response in responses:
+                self._append_usage(reply, response)
+
+    async def _summarize_context(
+        self,
+        older: list[Msg],
+        cfg: ContextConfig,
+    ) -> tuple[str, list[ChatResponse]]:
+        """逐批合并历史。所有批次完成之前不修改 AgentState。"""
+        prefix = self._context_prefix()
+        instruction = UserMsg(name="user", content=cfg.compression_prompt)
+        responses: list[ChatResponse] = []
+        while True:
+            batch, older = await self._take_summary_batch(prefix, older, instruction)
+            # 不递归进入 ReAct 循环，不暴露业务工具或向用户发送摘要增量。
+            result = await self.model(
+                messages=[*prefix, *batch, instruction], tools=None
+            )
+            text = result.get_text_content().strip()
+            if (
+                not result.is_last
+                or result.finished_reason != FinishedReason.COMPLETED
+                or any(isinstance(b, ToolCallBlock) for b in result.content)
+                or not text
+            ):
+                raise RuntimeError("未获得完整的文本摘要，保留原会话")
+            responses.append(result)
+            summary = "以下是历史摘要，请以最新的用户要求为准。\n" + text
+            if not older:
+                return summary, responses
+            prefix = [prefix[0], UserMsg("user", summary)]
+
+    async def _take_summary_batch(
+        self,
+        prefix: list[Msg],
+        older: list[Msg],
+        instruction: Msg,
+    ) -> tuple[list[Msg], list[Msg]]:
+        """历史过长时，选取能放入一次摘要请求的最长完整前缀。"""
+
+        async def fits(batch: list[Msg]) -> bool:
+            tokens = await self.model.count_tokens([*prefix, *batch, instruction], None)
+            return tokens < self.model.context_size
+
+        if await fits(older):
+            return older, []
+
+        boundaries = safe_boundaries(older)
+        left, right = 0, len(boundaries) - 1
+        while left < right:
+            mid = (left + right + 1) // 2
+            batch, _ = split_at(older, boundaries[mid])
+            if await fits(batch):
+                left = mid
+            else:
+                right = mid - 1
+        if left == 0:
+            raise ValueError(
+                "单个内容块或整组工具调用无法放入摘要请求，请缩短输入或工具结果"
+            )
+        return split_at(older, boundaries[left])
+
+    async def _execute_tool_call(
+        self, call: ToolCallBlock
+    ) -> tuple[ToolResultBlock, bool]:
         """每次只执行一个已经拼接完整的调用。错误也有对应的结果。"""
         try:
             arguments = json.loads(call.input)
             if not isinstance(arguments, dict):
-                raise ValueError("工具参数必须是 JSON 对象")
+                raise ValueError("工具参数必须是 JSON 对象")  # noqa: TRY004 - 沿用工具参数校验的错误类型
             output = await self.toolkit.call_tool(name=call.name, arguments=arguments)
-            text = output if isinstance(output, str) else json.dumps(
-                output, ensure_ascii=False, default=str,
+            text = (
+                output
+                if isinstance(output, str)
+                else json.dumps(
+                    output,
+                    ensure_ascii=False,
+                    default=str,
+                )
             )
             success = True
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001 - 业务工具抛出的异常均需返回对应结果
             text = f"工具执行失败（{type(error).__name__}）"
             success = False
         return ToolResultBlock(id=call.id, name=call.name, output=text), success
 
-
-    def _append_model_response(
-        self, answer: Msg, response: ChatResponse, *, at_limit: bool,
-    ) -> list[ToolCallBlock]:
-        """只从最新完整响应中提取调用。先判断是否允许执行，再写入历史。"""
+    @staticmethod
+    def _append_usage(answer: Msg, response: ChatResponse) -> None:
         usage = response.usage
         if usage is not None:
-            answer.append_usage(MessageUsage(
-                input_tokens=usage.input_tokens,
-                output_tokens=usage.output_tokens,
-                cache_input_tokens=usage.cache_input_tokens or 0,
-                cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
-            ))
+            answer.append_usage(
+                MessageUsage(
+                    input_tokens=usage.input_tokens,
+                    output_tokens=usage.output_tokens,
+                    cache_input_tokens=usage.cache_input_tokens or 0,
+                    cache_creation_input_tokens=usage.cache_creation_input_tokens or 0,
+                )
+            )
 
+    def _append_model_response(
+        self,
+        answer: Msg,
+        response: ChatResponse,
+        *,
+        at_limit: bool,
+    ) -> list[ToolCallBlock]:
+        """只从最新完整响应中提取调用。先判断是否允许执行，再写入历史。"""
+        self._append_usage(answer, response)
         blocks = response.content
         calls = [b for b in blocks if isinstance(b, ToolCallBlock)]
         reason = response.finished_reason
@@ -262,13 +445,17 @@ class Agent:
 
         if calls and at_limit:
             answer.content.extend(b for b in blocks if not isinstance(b, ToolCallBlock))
-            answer.content.append(TextBlock(
-                text=f"已达到工具调用轮数上限（{self.max_iters}），本轮结束。",
-            ))
+            answer.content.append(
+                TextBlock(
+                    text=f"已达到工具调用轮数上限（{self.max_iters}），本轮结束。",
+                )
+            )
             answer.finished_reason = ReplyFinishedReason.EXCEED_MAX_ITERS
             return []
 
-        if not calls and not any(isinstance(b, TextBlock) and b.text.strip() for b in blocks):
+        if not calls and not any(
+            isinstance(b, TextBlock) and b.text.strip() for b in blocks
+        ):
             raise ValueError("模型没有返回有效的回复内容")
 
         answer.content.extend(blocks)

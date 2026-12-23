@@ -159,7 +159,7 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
         self.toolkit = Toolkit()
         await self.toolkit.add_tool(FunctionTool(add))
 
-    def model_for(self, handler) -> DeepSeekChatModel:
+    def model_for(self, handler, **kwargs) -> DeepSeekChatModel:
         client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
         self.addAsyncCleanup(client.aclose)
         return DeepSeekChatModel(
@@ -168,7 +168,91 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
             ),
             model="test-model",
             http_client=client,
+            **kwargs,
         )
+
+    async def test_compress_mid_reply_and_resume_stream(self) -> None:
+        """首次提问后连续取三页数据，第四次推理前压缩掉整条助手消息。"""
+        fetched = []
+
+        def fetch(page: int) -> str:
+            fetched.append(page)
+            return "x" * (4 * [2200, 2100, 2100][page - 1])
+
+        await self.toolkit.add_tool(FunctionTool(fetch))
+        streams = iter(
+            [tool_delta(f"p{i}", "fetch", json.dumps({"page": i})) for i in (1, 2, 3)]
+            + [text_event("已完成")]
+        )
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            body = json.loads(request.content)
+            self.requests.append(body)
+            if body["stream"]:
+                return httpx2.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    stream=DeepSeekStream([next(streams), usage_event(10, 4, 2)]),
+                )
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "summary",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {
+                                "role": "assistant",
+                                "content": "三页已查完，待汇总",
+                            },
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 6500,
+                        "completion_tokens": 20,
+                        "total_tokens": 6520,
+                    },
+                },
+            )
+
+        agent = Agent(
+            "助手", "查询", self.model_for(handler, context_size=8000), self.toolkit
+        )
+        items = []
+        async for item in agent.reply_stream("Q" * 400, yield_final_msg=True):
+            items.append(item)
+            if isinstance(item, ToolResultStartEvent):
+                pending = agent.state.get_unfinished_tool_calls(agent.name)
+                self.assertEqual([c.id for c in pending], [item.tool_call_id])
+            if isinstance(item, ToolResultEndEvent):
+                self.assertEqual(agent.state.get_unfinished_tool_calls(agent.name), [])
+
+        self.assertEqual(fetched, [1, 2, 3])
+        self.assertEqual(
+            [r["stream"] for r in self.requests], [True, True, True, False, True]
+        )
+        prompt, resumed = self.requests[-2:]
+        self.assertNotIn("tools", prompt)
+        self.assertEqual(
+            [m["tool_call_id"] for m in prompt["messages"] if m["role"] == "tool"],
+            ["p1", "p2", "p3"],
+        )
+        self.assertIn("tools", resumed)
+        self.assertEqual([m["role"] for m in resumed["messages"]], ["system", "user"])
+        self.assertIn("三页已查完", resumed["messages"][-1]["content"])
+        self.assertEqual(agent.state.cur_iter, 3)
+        reply = items[-1]
+        self.assertEqual({event.reply_id for event in items[:-1]}, {reply.id})
+        self.assertEqual(reply.get_text_content(), "已完成")
+        self.assertEqual(agent.state.context, [reply])
+        self.assertEqual(
+            (reply.usage.input_tokens, reply.usage.output_tokens), (6540, 36)
+        )
+        self.assertEqual(reply.usage.cache_input_tokens, 8)
 
     async def test_agent_sends_tool_schema_and_receives_call(self) -> None:
         def handler(request: httpx2.Request) -> httpx2.Response:
@@ -407,7 +491,10 @@ class TestToolRequest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已达到工具调用轮数上限", notice.chunk.get_text_content())
         self.assertEqual(notice.chunk.get_text_content(), reply.get_text_content())
         self.assertEqual(
-            end, ReplyEndEvent(reply.id, ReplyFinishedReason.EXCEED_MAX_ITERS)
+            end,
+            ReplyEndEvent(
+                reply.id, ReplyFinishedReason.EXCEED_MAX_ITERS, agent.state.session_id
+            ),
         )
         self.assertEqual([call.id for call in reply.get_tool_calls()], ["first"])
 

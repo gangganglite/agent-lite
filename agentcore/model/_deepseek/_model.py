@@ -1,6 +1,7 @@
 from collections import OrderedDict
+from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import datetime
-from typing import Any, AsyncIterator, AsyncGenerator
+from typing import Any
 
 import httpx2
 from openai import AsyncOpenAI, AsyncStream
@@ -8,12 +9,12 @@ from openai.types.chat import ChatCompletion, ChatCompletionMessageFunctionToolC
 
 from agentcore._utils._common import _generate_id
 from agentcore.credential import DeepSeekCredential
-from agentcore.formatter import FormatterBase, DeepSeekChatFormatter
+from agentcore.formatter import DeepSeekChatFormatter, FormatterBase
 from agentcore.message import (
     Msg,
     ResponseBlock,
-    ThinkingBlock,
     TextBlock,
+    ThinkingBlock,
     ToolCallBlock,
 )
 from agentcore.model._base import ChatModelBase
@@ -29,9 +30,10 @@ class DeepSeekChatModel(ChatModelBase):
         model: str,
         formatter: FormatterBase | None = None,
         *,
+        context_size: int = 65536,
         http_client: httpx2.AsyncClient | None = None,
     ) -> None:
-        super().__init__(model)
+        super().__init__(model, context_size=context_size)
         self.client = AsyncOpenAI(
             api_key=credential.api_key.get_secret_value(),
             base_url=credential.base_url,

@@ -7,7 +7,7 @@ import httpx2
 from openai import APIError
 from pydantic import SecretStr
 
-from agentcore.agent._agent import Agent
+from agentcore.agent import Agent, ContextConfig
 from agentcore.app.storage import FileStorage
 from agentcore.credential import DeepSeekCredential
 from agentcore.event._event import (
@@ -112,6 +112,9 @@ def main() -> None:
     agent_id = "assistant"
     session_id = "demo"
     storage_dir = ".sessions"
+    # 测试自动压缩时可将预算调小，例如 4096，并单独设置测试会话 ID。
+    context_size = 65536
+    context_config = ContextConfig(trigger_ratio=0.8, reserve_ratio=0.1)
 
     dotenv.load_dotenv()
     api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
@@ -125,6 +128,7 @@ def main() -> None:
 
     model = DeepSeekChatModel(
         credential=credential,
+        context_size=context_size,
         model=os.getenv("DEEPSEEK_MODEL", "").strip() or "deepseek-flash",
     )
     with asyncio.Runner() as runner:
@@ -164,6 +168,7 @@ def main() -> None:
             toolkit=toolkit,
             middlewares=[TimingMiddleware()],
             state=session.state,
+            context_config=context_config,
         )
 
         print(
@@ -179,7 +184,10 @@ def main() -> None:
                     continue
 
                 try:
+                    previous_summary = agent.state.summary
                     runner.run(print_stream(agent, question))
+                    if agent.state.summary != previous_summary:
+                        print(f"[上下文已压缩] 保留消息 {len(agent.state.context)} 条")
                     runner.run(
                         storage.update_session_state(
                             user_id=user_id,

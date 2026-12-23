@@ -136,13 +136,17 @@ class TestStream(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(chunks[-1].finished_reason, expected)
 
     async def test_context_saved_once_and_reused(self) -> None:
-        """生成过程中不写历史，下一轮只携带一份完整问答。"""
+        """用户输入立即可见，助手只写完整响应，下一轮只携带一份问答。"""
         stream = self.agent.reply_stream("打个招呼")
         events = []
         async for event in stream:
             events.append(event)
-            if not isinstance(event, ReplyEndEvent):
-                self.assertEqual(self.agent.state.context, [])
+            expected = ["打个招呼"]
+            if isinstance(event, (ModelCallEndEvent, ReplyEndEvent)):
+                expected.append("你好")
+            self.assertEqual(
+                [m.get_text_content() for m in self.agent.state.context], expected
+            )
         self.assertEqual(
             [type(event) for event in events],
             [
@@ -299,6 +303,8 @@ class TestStreamCLI(unittest.TestCase):
         self.assertEqual(len(requests[1]["messages"]), 2)
         self.assertEqual(requests[1]["messages"][-1]["content"], "第二问")
         self.assertIn("连接中断", output.getvalue())
+        self.assertIn("[回复结束] 结束原因：error", output.getvalue())
+        self.assertIn("[回复结束] 结束原因：completed", output.getvalue())
         self.assertEqual(output.getvalue().count("[计时]"), 2)
         for text, result in (("半句", "请求失败"), ("你好", "completed")):
             self.assertRegex(
@@ -306,7 +312,7 @@ class TestStreamCLI(unittest.TestCase):
                 rf"助手：{text}\n\[计时\] 模型 deepseek-flash 本次调用耗时 \d+\.\d{{3}} 秒\n"
                 rf"\[模型结束 #1\] {result}",
             )
-        self.assertIn("[会话已保存]", output.getvalue())
+        self.assertEqual(output.getvalue().count("[会话已保存]"), 1)
 
     def test_session_is_restored_across_cli_runs(self) -> None:
         """同一 session_id 在两次 CLI 启动之间恢复历史上下文。"""
