@@ -19,6 +19,7 @@ from agentcore.message import (
     ToolCallState,
     ToolResultBlock,
     ToolResultState,
+    UserMsg,
 )
 from agentcore.model import ChatResponse
 from agentcore.model._model_usage import ChatUsage
@@ -179,6 +180,8 @@ class TestPermission(unittest.IsolatedAsyncioTestCase):
         wrong.confirm_results[0].tool_call.id = "wrong"
         for inp in [
             "下一问",
+            UserMsg(name="user", content="下一问"),
+            [UserMsg(name="user", content="下一问")],
             UserInterruptEvent(reply_id="wrong"),
             changed,
             wrong,

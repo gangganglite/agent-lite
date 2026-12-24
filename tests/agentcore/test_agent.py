@@ -74,6 +74,47 @@ class TestAgent(unittest.IsolatedAsyncioTestCase):
         self.assertIs(reply.finished_reason, ReplyFinishedReason.COMPLETED)
         self.assertIsNone(reply.usage)
 
+    async def test_reply_accepts_user_msg(self) -> None:
+        user_msg = UserMsg(name="小林", content="法国的首都是哪里？")
+
+        reply = await self.agent.reply(user_msg)
+
+        self.assertEqual(reply.get_text_content(), "巴黎")
+        self.assertEqual(self.agent.state.context[0], user_msg)
+        self.assertEqual(
+            self.requests[0]["messages"],
+            [
+                {"role": "system", "content": "只回答城市名。"},
+                {"role": "user", "content": "法国的首都是哪里？"},
+            ],
+        )
+
+    async def test_reply_accepts_list_of_messages_in_order(self) -> None:
+        inputs = [
+            UserMsg(name="小林", content="请记住这个城市。"),
+            UserMsg(name="小林", content="法国的首都是哪里？"),
+        ]
+
+        reply = await self.agent.reply(inputs)
+
+        self.assertEqual(reply.get_text_content(), "巴黎")
+        self.assertEqual(self.agent.state.context[:2], inputs)
+        self.assertEqual(
+            self.requests[0]["messages"],
+            [
+                {"role": "system", "content": "只回答城市名。"},
+                {"role": "user", "content": "请记住这个城市。"},
+                {"role": "user", "content": "法国的首都是哪里？"},
+            ],
+        )
+
+    async def test_reply_rejects_empty_or_invalid_message_list(self) -> None:
+        with self.assertRaisesRegex(ValueError, "不能为空"):
+            await self.agent.reply([])
+        with self.assertRaisesRegex(TypeError, "必须是 Msg"):
+            await self.agent.reply(["not a message"])
+        self.assertEqual(self.agent.state.context, [])
+
     async def test_model_formats_message_blocks(self) -> None:
         """模型将多个文本块按顺序合并，助手消息保留推理字段。"""
         messages = [

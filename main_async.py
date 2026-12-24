@@ -27,8 +27,8 @@ from agentcore.event import (
     UserInterruptEvent,
 )
 from agentcore.message import Msg, ToolResultState
-from agentcore.middleware._timing import TimingMiddleware
-from agentcore.model._deepseek._model import DeepSeekChatModel
+from agentcore.middleware import TimingMiddleware
+from agentcore.model import DeepSeekChatModel
 from agentcore.state import AgentState
 from agentcore.tool import FunctionTool, Toolkit
 

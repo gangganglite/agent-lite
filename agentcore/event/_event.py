@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from pydantic import BaseModel, StrictBool
 
-from ..message import ToolCallBlock, ToolResultState
+from ..message import Msg, ToolCallBlock, ToolResultState
 from ..model import ChatResponse, FinishedReason
 from ..tool import ToolChunk
 from ..types import ReplyFinishedReason
@@ -88,4 +88,4 @@ class UserInterruptEvent(AgentEvent):
     pass
 
 
-ReplyInput = str | UserConfirmResultEvent | UserInterruptEvent
+ReplyInput = str | Msg | list[Msg] | UserConfirmResultEvent | UserInterruptEvent

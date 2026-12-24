@@ -5,10 +5,10 @@ import dotenv
 from openai import APIError
 from pydantic import SecretStr
 
-from agentcore.agent._agent import Agent
+from agentcore.agent import Agent
 from agentcore.credential import DeepSeekCredential
 from agentcore.message import Msg
-from agentcore.model._deepseek._model import DeepSeekChatModel
+from agentcore.model import DeepSeekChatModel
 
 
 def print_usage(reply: Msg | None) -> None:

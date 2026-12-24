@@ -162,12 +162,17 @@ class Agent:
     async def _check_incoming_event(self, inputs: ReplyInput) -> bool:
         """校验完成前不修改任何会话状态。"""
         pending = self.state.get_awaiting_tool_calls(self.name)
-        if isinstance(inputs, str):
+        if isinstance(inputs, (str, Msg)) or isinstance(inputs, list):
             if pending:
                 raise ValueError("请先确认或中断当前回复")
             current = self.state.get_reply_message(self.name)
             if current is not None and current.finished_reason is None:
                 raise ValueError("发现未正常结束的执行记录，请先核对工具结果")
+            if isinstance(inputs, list):
+                if not inputs:
+                    raise ValueError("消息列表不能为空")
+                if not all(isinstance(message, Msg) for message in inputs):
+                    raise TypeError("消息列表中的元素必须是 Msg")
             return False
         if not isinstance(inputs, (UserConfirmResultEvent, UserInterruptEvent)):
             raise TypeError("请输入字符串或用户确认、中断事件")
@@ -253,11 +258,14 @@ class Agent:
         resumed = await self._check_incoming_event(inputs)
         previous = self.state.model_copy()
         if not resumed:
-            assert isinstance(inputs, str)
-            self.state.context = [
-                *previous.context,
-                UserMsg(name="user", content=inputs),
-            ]
+            if isinstance(inputs, str):
+                new_messages = [UserMsg(name="user", content=inputs)]
+            elif isinstance(inputs, Msg):
+                new_messages = [inputs]
+            else:
+                assert isinstance(inputs, list)
+                new_messages = inputs
+            self.state.context = [*previous.context, *new_messages]
             self.state.reply_context = ReplyContext()
             self._structured_tool = None
         if structured_schema is not None:
