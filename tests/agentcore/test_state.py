@@ -138,6 +138,23 @@ class TestAgentStateToolProgress(unittest.TestCase):
         restored = AgentState.model_validate_json(state.model_dump_json())
         self.assertEqual(restored.permission_context.mode, PermissionMode.DONT_ASK)
 
+    def test_structured_output_state_is_persisted(self) -> None:
+        state = AgentState()
+        state.reply_context.structured_schema = {
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+        }
+        state.reply_context.structured_output = {"answer": "ok"}
+        state.reply_context.structured_attempts = 2
+
+        restored = AgentState.model_validate_json(state.model_dump_json())
+        self.assertEqual(
+            restored.reply_context.structured_output,
+            {"answer": "ok"},
+        )
+        self.assertEqual(restored.reply_context.structured_attempts, 2)
+
     def test_name_filter_does_not_expose_other_agents_calls(self) -> None:
         state = self.make_state()
         state.context.append(

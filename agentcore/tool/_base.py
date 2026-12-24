@@ -34,6 +34,8 @@ class ToolBase(ABC):
     is_read_only: bool = False
     is_concurrency_safe: bool = True
     timeout: float | None = None
+    is_state_injected: bool = False
+    is_internal: bool = False
 
     def __init__(
         self,

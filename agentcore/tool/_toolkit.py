@@ -32,9 +32,19 @@ class Toolkit:
     ) -> ToolBase | None:
         return self._tools.get(name)
 
+    async def remove_tool(self, name: str) -> ToolBase | None:
+        """移除工具并从其分组中删除。"""
+        tool = self._tools.pop(name, None)
+        if tool is not None:
+            for names in self._groups.values():
+                names.discard(name)
+        return tool
+
     async def get_tool_schemas(
         self,
         groups: list[str] | None = None,
+        *,
+        include_internal: bool = False,
     ) -> list[dict]:
         names = set(self._tools)
         if groups is not None:
@@ -47,6 +57,7 @@ class Toolkit:
             tool.get_tool_schema()
             for tool in self._tools.values()
             if tool.name in names
+            and (include_internal or not tool.is_internal)
         ]
 
     async def call_tool(
@@ -69,7 +80,6 @@ class Toolkit:
         state: AgentState | None = None,
     ):
         """以 AgentScope 风格返回工具增量结果和最终结果。"""
-        del state  # 当前版本暂不注入 AgentState，保留接口供后续扩展。
         tool = await self.get_tool(tool_call.name)
         if tool is None:
             yield ToolResponse(
@@ -83,6 +93,11 @@ class Toolkit:
             arguments = json.loads(tool_call.input)
             if not isinstance(arguments, dict):
                 raise ValueError("工具参数必须是 JSON 对象")
+
+            if tool.is_state_injected:
+                if state is None:
+                    raise ValueError("该工具需要 AgentState")
+                arguments["_agent_state"] = state
 
             response = ToolResponse(id=tool_call.id)
 

@@ -2,14 +2,20 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 
+from pydantic import BaseModel, ValidationError
+
 from agentcore.message import (
+    AssistantMsg,
     Msg,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
     ToolResultBlock,
+    UserMsg,
 )
+from agentcore.exception import StructuredOutputError
 from agentcore.model._model_response import ChatResponse
+from agentcore.model._structured_response import StructuredResponse
 from agentcore.model.utils import _StreamAccumulator
 
 
@@ -51,6 +57,81 @@ class ChatModelBase(ABC):
             model_name=self.model,
             messages=messages,
             tools=tools,
+        )
+
+    async def generate_structured_output(
+        self,
+        messages: list[Msg],
+        structured_model: type[BaseModel],
+        *,
+        max_attempts: int = 3,
+    ) -> StructuredResponse:
+        """请求模型调用结构化输出工具并校验结果。"""
+        if not messages:
+            raise ValueError("messages 不能为空")
+        if not isinstance(structured_model, type) or not issubclass(
+            structured_model,
+            BaseModel,
+        ):
+            raise TypeError("structured_model 必须是 Pydantic BaseModel 子类")
+        if max_attempts < 1:
+            raise ValueError("max_attempts 必须大于 0")
+
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "GenerateStructuredOutput",
+                "description": "生成符合 Schema 的最终结构化结果",
+                "parameters": structured_model.model_json_schema(),
+            },
+        }
+        working = list(messages)
+        last_error = "模型没有调用结构化输出工具"
+
+        for _ in range(max_attempts):
+            response = await self(messages=working, tools=[tool])
+            call = next(
+                (
+                    block
+                    for block in response.content
+                    if isinstance(block, ToolCallBlock)
+                    and block.name == "GenerateStructuredOutput"
+                ),
+                None,
+            )
+            if call is None:
+                last_error = "模型没有调用结构化输出工具"
+            else:
+                try:
+                    payload = json.loads(call.input)
+                    if not isinstance(payload, dict):
+                        raise ValueError("结构化输出必须是 JSON 对象")
+                    result = structured_model.model_validate(payload)
+                    return StructuredResponse(
+                        content=result.model_dump(mode="json"),
+                        usage=response.usage,
+                        finished_reason=response.finished_reason,
+                    )
+                except (ValueError, ValidationError) as error:
+                    last_error = f"结构化输出校验失败：{error}"
+
+            working = [
+                *working,
+                AssistantMsg(
+                    name="assistant",
+                    content=response.content,
+                ),
+                UserMsg(
+                    name="system",
+                    content=(
+                        f"{last_error}。请重新调用 GenerateStructuredOutput，"
+                        "只提交符合 Schema 的 JSON 参数。"
+                    ),
+                ),
+            ]
+
+        raise StructuredOutputError(
+            f"结构化输出失败，已尝试 {max_attempts} 次：{last_error}"
         )
 
     @abstractmethod

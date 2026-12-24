@@ -1,4 +1,4 @@
-from typing import Literal, Sequence, Self, List
+from typing import Any, Literal, Sequence, Self, List
 
 from pydantic import BaseModel, Field
 
@@ -68,6 +68,9 @@ class Msg(BaseModel):
 
     usage: MessageUsage | None = Field(default=None)
     """The token usage information of the message"""
+
+    structured_output: dict[str, Any] | None = Field(default=None)
+    """Validated structured output produced by the Agent, when requested."""
 
     finished_reason: ReplyFinishedReason | None = Field(default=None)
     """Msg 还可以表示用户消息、系统消息，因此有些msg的finished_reason为None
@@ -166,7 +169,8 @@ def AssistantMsg(
     created_at: str | None = None,
     finished_at: str | None = None,
     id: str | None = None,
-    finished_reason: ReplyFinishedReason | None = None
+    finished_reason: ReplyFinishedReason | None = None,
+    structured_output: dict[str, Any] | None = None,
 ) -> Msg:
     """Create a user message with role ``"user"``.
 
@@ -208,6 +212,7 @@ def AssistantMsg(
         finished_at=finished_at,
         id=id or _generate_id(),
         finished_reason=finished_reason,
+        structured_output=structured_output,
     )
 
 

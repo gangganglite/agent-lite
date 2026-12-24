@@ -3,9 +3,13 @@ from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import Any
 
+from pydantic import BaseModel
+
 from agentcore._utils._common import _generate_timestamp
 from agentcore.agent._config import ContextConfig
 from agentcore.agent._context import safe_boundaries, split_at
+from agentcore.agent._structured_output_tool import GenerateStructuredOutputTool
+from agentcore.exception import StructuredOutputError
 from agentcore.event._event import (
     AgentEvent,
     ConfirmResult,
@@ -58,9 +62,12 @@ class Agent:
         middlewares: list[MiddlewareBase] | None = None,
         state: AgentState | None = None,
         context_config: ContextConfig | None = None,
+        structured_output_max_attempts: int = 3,
     ) -> None:
         if max_iters < 1:
             raise ValueError("max_iters 必须大于 0")
+        if structured_output_max_attempts < 1:
+            raise ValueError("structured_output_max_attempts 必须大于 0")
 
         self.name = name
         self._system_prompt = system_prompt
@@ -71,11 +78,23 @@ class Agent:
         self._replying = False
         self.toolkit = toolkit if toolkit is not None else Toolkit()
         self.max_iters = max_iters
+        self.structured_output_max_attempts = structured_output_max_attempts
         self.middlewares = list(middlewares or [])
+        self._structured_tool: GenerateStructuredOutputTool | None = None
 
-    async def reply(self, inputs: ReplyInput) -> Msg:
+    async def reply(
+        self,
+        inputs: ReplyInput,
+        structured_schema: type[BaseModel] | None = None,
+    ) -> Msg:
         """沿用原来的非流式入口。"""
-        async with aclosing(self._reply(inputs, stream=False)) as source:
+        async with aclosing(
+            self._reply(
+                inputs,
+                stream=False,
+                structured_schema=structured_schema,
+            )
+        ) as source:
             async for item in source:
                 if isinstance(item, Msg):
                     return item
@@ -84,6 +103,7 @@ class Agent:
     async def reply_stream(
         self,
         inputs: ReplyInput,
+        structured_schema: type[BaseModel] | None = None,
         yield_final_msg: bool = False,
     ) -> AsyncGenerator[AgentEvent | Msg]:
         """流式返回 Agent 执行过程中产生的事件。
@@ -97,7 +117,13 @@ class Agent:
             Msg: 最终完整回复，仅在 yield_final_msg=True 时返回。
         """
 
-        async with aclosing(self._reply(inputs, stream=True)) as source:
+        async with aclosing(
+            self._reply(
+                inputs,
+                stream=True,
+                structured_schema=structured_schema,
+            )
+        ) as source:
             async for item in source:
                 # 默认不返回最终的 Msg
                 if isinstance(item, Msg) and not yield_final_msg:
@@ -220,6 +246,7 @@ class Agent:
         inputs: ReplyInput,
         *,
         stream: bool,
+        structured_schema: type[BaseModel] | None = None,
     ) -> AsyncGenerator[AgentEvent | Msg]:
         if self._replying:
             raise RuntimeError("同一个 Agent 不能同时处理多个回复")
@@ -232,6 +259,11 @@ class Agent:
                 UserMsg(name="user", content=inputs),
             ]
             self.state.reply_context = ReplyContext()
+            self._structured_tool = None
+        if structured_schema is not None:
+            await self._set_structured_tool(structured_schema)
+        elif self.state.reply_context.structured_schema is not None and resumed:
+            raise ValueError("恢复结构化输出时必须重新传入 structured_schema")
         reply_id = self.state.reply_id
         self._replying = True
         # 恢复后或有副作用的调用开始后，不能回滚成一个可再次批准的 ASKING。
@@ -332,7 +364,27 @@ class Agent:
                                 output=decision.message,
                             )
                         yield self._record_result(call, result)
+                        if (
+                            self._structured_tool is not None
+                            and self.state.reply_context.structured_output is None
+                            and self.state.reply_context.structured_attempts
+                            >= self.structured_output_max_attempts
+                        ):
+                            raise StructuredOutputError(
+                                "结构化输出校验失败，已超过最大尝试次数"
+                            )
                     self.state.cur_iter += 1
+
+                if self.state.reply_context.structured_output is not None:
+                    answer = self._current_reply()
+                    answer.structured_output = (
+                        self.state.reply_context.structured_output.copy()
+                    )
+                    answer.content.append(
+                        TextBlock(text="结构化输出生成成功。")
+                    )
+                    answer.finished_reason = ReplyFinishedReason.COMPLETED
+                    break
 
                 # 整批调用都已闭合，现在才能压缩并推理。
                 rounds = self.state.cur_iter
@@ -375,6 +427,17 @@ class Agent:
                     usage.output_tokens if usage else 0,
                 )
                 if not calls:
+                    if self._structured_tool is not None:
+                        self.state.reply_context.structured_attempts += 1
+                        if (
+                            self.state.reply_context.structured_attempts
+                            >= self.structured_output_max_attempts
+                        ):
+                            raise StructuredOutputError(
+                                "模型未调用结构化输出工具，已超过最大尝试次数"
+                            )
+                        answer.finished_reason = None
+                        continue
                     if (
                         stream
                         and answer.finished_reason
@@ -413,6 +476,32 @@ class Agent:
             assert reply is not None
         return reply
 
+    async def _set_structured_tool(
+        self,
+        structured_schema: type[BaseModel],
+    ) -> None:
+        if not isinstance(structured_schema, type) or not issubclass(
+            structured_schema,
+            BaseModel,
+        ):
+            raise TypeError("structured_schema 必须是 Pydantic BaseModel 子类")
+
+        self._structured_tool = GenerateStructuredOutputTool(structured_schema)
+        self.state.reply_context.structured_schema = (
+            structured_schema.model_json_schema()
+        )
+        existing = await self.toolkit.get_tool(self._structured_tool.name)
+        if existing is not None:
+            if not getattr(existing, "is_internal", False):
+                raise ValueError(
+                    f"工具名称 {self._structured_tool.name} 已被业务工具占用"
+                )
+            await self.toolkit.remove_tool(self._structured_tool.name)
+        await self.toolkit.add_tool(
+            self._structured_tool,
+            group="__internal__",
+        )
+
     def _context_prefix(self) -> list[Msg]:
         messages = [SystemMsg(name="system", content=self._system_prompt)]
         if self.state.summary:
@@ -426,7 +515,9 @@ class Agent:
                 *self._context_prefix(),
                 *(msg for msg in self.state.context if msg.content),
             ],
-            "tools": await self.toolkit.get_tool_schemas(),
+            "tools": await self.toolkit.get_tool_schemas(
+                include_internal=self._structured_tool is not None,
+            ),
         }
 
     async def _split_context_for_compression(

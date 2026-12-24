@@ -1,3 +1,5 @@
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from agentcore._utils._common import _generate_id
@@ -23,6 +25,15 @@ class ReplyContext(BaseModel):
 
     cur_iter: int = 0
     """当前回复已经完成的推理与执行轮数。"""
+
+    structured_schema: dict[str, Any] | None = None
+    """当前回复要求的结构化输出 Schema。"""
+
+    structured_output: dict[str, Any] | None = None
+    """已经通过校验的结构化结果。"""
+
+    structured_attempts: int = 0
+    """结构化输出已经尝试的次数。"""
 
 
 class AgentState(BaseModel):
