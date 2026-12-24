@@ -1,4 +1,6 @@
+import tomllib
 import unittest
+from pathlib import Path
 
 from agentcore import __version__
 from agentcore.agent import Agent, ContextConfig
@@ -42,8 +44,10 @@ from agentcore.types import ReplyFinishedReason
 
 
 class TestPublicAPI(unittest.TestCase):
-    def test_version_is_set(self) -> None:
-        self.assertEqual(__version__, "0.15.0a1")
+    def test_version_matches_pyproject(self) -> None:
+        pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        with pyproject.open("rb") as file:
+            self.assertEqual(__version__, tomllib.load(file)["project"]["version"])
 
     def test_public_symbols_are_importable(self) -> None:
         symbols = [
