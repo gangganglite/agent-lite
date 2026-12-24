@@ -1,5 +1,5 @@
 [project]
-name = "agent-lite"
+name = "agentlite"
 version = "0.15"
 description = "轻量级 Python Agent 框架，提供工具调用、会话状态与结构化输出"
 readme = "README.md"

@@ -1,6 +1,6 @@
 # 公共 API 与发布说明
 
-本文档适用于 `agent-lite 0.15`。建议使用下列公共导入路径。以 `_` 开头的内部模块不属于公共 API。
+本文档适用于 `agentlite 0.15`。建议使用下列公共导入路径。以 `_` 开头的内部模块不属于公共 API。
 
 ## 推荐导入路径
 
@@ -115,6 +115,6 @@ async for item in toolkit.call_tool_stream(tool_call, state=agent.state):
 
 ```bash
 uv build
-python -m pip install --target /tmp/agent-lite-install dist/agent_lite-0.15-py3-none-any.whl
-PYTHONPATH=/tmp/agent-lite-install python -P -c "from agentcore.agent import Agent; from agentcore.model import DeepSeekChatModel"
+python -m pip install --target /tmp/agentlite-install dist/agentlite-0.15-py3-none-any.whl
+PYTHONPATH=/tmp/agentlite-install python -P -c "from agentcore.agent import Agent; from agentcore.model import DeepSeekChatModel"
 ```

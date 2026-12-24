@@ -1,6 +1,6 @@
-# agent-lite
+# AgentLite
 
-agent-lite 是一个轻量级 Python Agent 框架，已接入 DeepSeek。`0.15` 版本支持多轮对话、工具调用、工具权限确认、会话状态保存、流式事件和 Pydantic 结构化输出。
+AgentLite 是一个轻量级 Python Agent 框架，已接入 DeepSeek。`0.15` 版本支持多轮对话、工具调用、工具权限确认、会话状态保存、流式事件和 Pydantic 结构化输出。
 
 公共接口位于 `agentcore` 的各个子包中，部分配置和行为仍可能在后续版本调整。
 
@@ -15,7 +15,7 @@ python -m pip install .
 `0.15` 发布到 Python 包仓库后，也可以指定版本安装。
 
 ```bash
-python -m pip install agent-lite==0.15
+python -m pip install agentlite==0.15
 ```
 
 设置环境变量 `DEEPSEEK_API_KEY` 后即可调用真实模型。
