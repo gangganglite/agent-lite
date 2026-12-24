@@ -1,4 +1,4 @@
-"""Public package namespace for the agentlite framework."""
+"""Public package namespace for the fast-agentcore framework."""
 
 __version__ = "0.15"
 
